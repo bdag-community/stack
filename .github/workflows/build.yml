@@ -17,15 +17,15 @@ env:
   GO_VERSION: "1.26.x"
   GOFLAGS: "-buildvcs=false"
   PACKAGE_NAME: "pool-stack-docker"
-  # All of the below are overridable per-repo via Settings > Secrets and
-  # variables > Actions > Variables (e.g. bem-amado/stack points these at its
-  # own personal mirrors while staging changes) rather than editing the
-  # literals here.
-  TARGET_RELEASE_REPO: BlockdagEngineering/bdag-releases
-  BLOCKDAG_NODE_REPO: ${{ vars.BLOCKDAG_NODE_REPO || 'BlockdagEngineering/blockdag-corechain' }}
-  POOL_REPO: ${{ vars.POOL_REPO || 'BlockdagEngineering/pool' }}
-  DASHBOARD_REPO: ${{ vars.DASHBOARD_REPO || 'BlockdagEngineering/redis-dash' }}
-  NODE_DASHBOARD_REPO: ${{ vars.NODE_DASHBOARD_REPO || 'BlockdagEngineering/node-dashboard' }}
+  TARGET_RELEASE_REPO: ${{ vars.BDAG_STACK_RELEASES_REPO || 'bdag-community/bdag-stack-releases' }}
+  BLOCKDAG_NODE_REPO: bdag-community/blockdag-corechain
+  POOL_REPO: bdag-community/pool
+  DASHBOARD_REPO: bdag-community/redis-dash
+  NODE_DASHBOARD_REPO: bdag-community/node-dashboard
+  BLOCKDAG_NODE_REF: ${{ vars.BLOCKDAG_NODE_REF || '2cc70ffd84eb45a716862b28f95f6fa4b6add632' }}
+  POOL_REF: ${{ vars.POOL_REF || 'b93b8d600b37c4b91db318b18a41b61047c57d2f' }}
+  DASHBOARD_REF: ${{ vars.DASHBOARD_REF || '2d3ade411869e10a79690d690476d5ff5478f6d9' }}
+  NODE_DASHBOARD_REF: ${{ vars.NODE_DASHBOARD_REF || '3c7cdaf51f2447a493a460f472b86c94d9e8995c' }}
 
 jobs:
   build-and-package:
@@ -48,6 +48,10 @@ jobs:
         id: version
         shell: bash
         run: |
+          if [[ ! "${TARGET_RELEASE_REPO}" =~ ^bdag-community/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Release destination must be a bdag-community repository."
+            exit 1
+          fi
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
@@ -65,7 +69,7 @@ jobs:
           repository: ${{ env.BLOCKDAG_NODE_REPO }}
           token: ${{ secrets.PRIVATE_REPO_TOKEN || github.token }}
           path: src/blockdag-node
-          ref: main
+          ref: ${{ env.BLOCKDAG_NODE_REF }}
           fetch-depth: 0
           fetch-tags: true
 
@@ -75,7 +79,7 @@ jobs:
           repository: ${{ env.POOL_REPO }}
           token: ${{ secrets.PRIVATE_REPO_TOKEN || github.token }}
           path: src/pool
-          ref: main
+          ref: ${{ env.POOL_REF }}
 
       - name: Checkout dashboard repo
         uses: actions/checkout@v4
@@ -83,7 +87,7 @@ jobs:
           repository: ${{ env.DASHBOARD_REPO }}
           token: ${{ secrets.PRIVATE_REPO_TOKEN || github.token }}
           path: src/dashboard
-          ref: main
+          ref: ${{ env.DASHBOARD_REF }}
 
       - name: Checkout node-only dashboard repo
         uses: actions/checkout@v4
@@ -91,7 +95,7 @@ jobs:
           repository: ${{ env.NODE_DASHBOARD_REPO }}
           token: ${{ secrets.PRIVATE_REPO_TOKEN || github.token }}
           path: src/node-dashboard
-          ref: main
+          ref: ${{ env.NODE_DASHBOARD_REF }}
 
       - name: Verify upstream checkouts
         shell: bash
@@ -161,11 +165,17 @@ jobs:
             GOFLAGS=-buildvcs=false
           )
           env "${common_env[@]}" go build -buildvcs=false -trimpath -o build/bin/pool ./cmd/pool
+          env "${common_env[@]}" go build -buildvcs=false -trimpath -o build/bin/pool-payer ./cmd/pool-payer
+          env "${common_env[@]}" go build -buildvcs=false -trimpath -o build/bin/pool-wallet-init ./cmd/pool-wallet-init
+          env "${common_env[@]}" go build -buildvcs=false -trimpath -o build/bin/pool-schema-init ./cmd/pool-schema-init
           # poolworker is pure stdlib; build it without cgo so it stays static.
           env GOOS=linux GOARCH=${{ matrix.goarch }} CGO_ENABLED=0 GOFLAGS=-buildvcs=false \
             go build -trimpath -o build/bin/poolworker ./cmd/poolworker
           env "${common_env[@]}" go build -buildvcs=false -trimpath -o build/bin/dashboard-api ./cmd/dashboard-api
           cp -f ./build/bin/pool ../../bin/mining-pool
+          cp -f ./build/bin/pool-payer ../../bin/pool-payer
+          cp -f ./build/bin/pool-wallet-init ../../bin/pool-wallet-init
+          cp -f ./build/bin/pool-schema-init ../../bin/pool-schema-init
           cp -f ./build/bin/poolworker ../../bin/poolworker
           cp -f ./build/bin/dashboard-api ../../bin/dashboard-api
 
@@ -186,7 +196,7 @@ jobs:
             go build -trimpath -o ../../bin/node-dashboard .
 
       - name: Ensure executables
-        run: chmod +x bin/blockdag-node bin/nodeworker bin/mining-pool bin/poolworker bin/dashboard-api bin/dashboard bin/node-dashboard
+        run: chmod +x bin/blockdag-node bin/nodeworker bin/mining-pool bin/poolworker bin/pool-payer bin/pool-wallet-init bin/pool-schema-init bin/dashboard-api bin/dashboard bin/node-dashboard
 
       - name: Verify release architecture
         shell: bash
@@ -196,6 +206,9 @@ jobs:
             bin/nodeworker \
             bin/mining-pool \
             bin/poolworker \
+            bin/pool-payer \
+            bin/pool-wallet-init \
+            bin/pool-schema-init \
             bin/dashboard-api \
             bin/dashboard \
             bin/node-dashboard
@@ -203,7 +216,7 @@ jobs:
       - name: Generate checksums
         shell: bash
         run: |
-          sha256sum bin/blockdag-node bin/nodeworker bin/mining-pool bin/poolworker bin/dashboard-api bin/dashboard bin/node-dashboard > checksums.txt
+          sha256sum bin/blockdag-node bin/nodeworker bin/mining-pool bin/poolworker bin/pool-payer bin/pool-wallet-init bin/pool-schema-init bin/dashboard-api bin/dashboard bin/node-dashboard > checksums.txt
 
       - name: Validate compose (pool Dockerfile)
         shell: bash
@@ -344,6 +357,8 @@ jobs:
           These archives are consumed by the public bdagrig CLI, which manages
           release cutover, dataset selection, and stack startup.
           EOF
+          printf '\n' >> release-assets/release-notes.md
+          cat docs/pool-wallet-release-notes-draft.md >> release-assets/release-notes.md
           ls -lh release-assets
 
       - name: Upload release assets folder

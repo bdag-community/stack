@@ -2,7 +2,7 @@
 
 This stack can be run in any environment where docker is installed. It includes
 an upgradable BDAG node, a mining pool with its database, the Redis-backed
-dashboard runtime from `BlockdagEngineering/redis-dash`, and a host-level
+dashboard runtime from `bdag-community/redis-dash`, and a host-level
 status sampler for health telemetry.
 
 On Ubuntu/Debian hosts, install the required Docker packages before running the
@@ -24,18 +24,26 @@ Open a new shell, then verify `docker compose version` works without sudo.
 | `pool` | Mining pool (Stratum :3334), poolworker supervises it as PID 1 | ASIC Stratum and block submission |
 | `pool-db` | Postgres | Pool persistence, schema auto-loaded |
 | `dashboard` | Redis-backed Go dashboard | Browser UI, private Redis state, live ingest, status API |
+| `dashboard-log-proxy` | Restricted local Docker log proxy | Lets the dashboard read configured container logs without Docker control access |
 | `minerops` | Python ops runtime | Reboots stalled ASICs over the LAN |
 | `miner-route` | Alpine + host networking | Keeps a routed gateway to a remote miner LAN alive when configured |
 
 Status sampling runs as a host systemd unit (installed by
 `ops/install-dashboard.sh`), not as a Docker Compose service.
 
+The dashboard listens on `127.0.0.1:8088` by default and its status and log
+views do not require a viewer login. To access it remotely, use an authenticated
+reverse proxy, or explicitly set `DASHBOARD_LISTEN` to a trusted LAN interface
+and restrict access at the network boundary. Miner-control actions have a
+separate control-token requirement.
+
 
 ## Release package
 
 The stack release repo publishes runtime payload zips only. The public
 `bdagrig` CLI is the installer/orchestrator and fetches these payloads from
-`BlockdagEngineering/bdag-stack-releases`.
+the planned community-owned `bdag-community/bdag-stack-releases` repository.
+That destination must be provisioned and verified before a release is published.
 
 Stack GitHub Releases attach one runtime payload zip per Linux container
 architecture:
@@ -48,10 +56,11 @@ Each payload zip contains `bin/` (pre-built `blockdag-node`, `nodeworker`,
 `docker-compose.yml`, `dockerfile`, `.env.example`, `docker/`, `sql/`,
 `tools/`, `scripts/`, `ops/`, and the release metadata files
 `checksums.txt`, `release-payload.env`, and `version.txt`. Release images stage
-their binaries from `./bin`; release workflow source checkouts are limited to
-`BlockdagEngineering/blockdag-corechain`, `BlockdagEngineering/pool`,
-`BlockdagEngineering/redis-dash`, and `BlockdagEngineering/node-dashboard`
-from `main`. The pool stack uses `dashboard` from `redis-dash`; node-only
+their binaries from `./bin`. By default, the release workflow checks out
+`bdag-community/blockdag-corechain`, `bdag-community/pool`,
+`bdag-community/redis-dash`, and `BlockdagEngineering/node-dashboard` from
+`main`; the develop workflow uses `develop`. The pool stack uses `dashboard`
+from `redis-dash`; node-only
 deployments select `node-dashboard`. Legacy collector, dashboard2, CPU-miner,
 and GPU-miner source trees are not packaged or run.
 
@@ -101,6 +110,20 @@ and `bdagrig up` points the release at it on cutover.
 images and brings up the selected services together rather than sequencing
 them itself: node and pool start concurrently, and poolworker gates its own
 startup on node health instead of waiting for an installer phase to do it.
+
+For the first upgrade from a release that did not configure a long shutdown
+grace period, build the replacement first, then explicitly give the existing
+node enough time to flush during recreation:
+
+```bash
+scripts/bdag-low-io-build.sh
+docker compose up -d --no-build --timeout 960
+```
+
+Run these commands from the installed stack directory with its existing `.env`
+and data mounts. A timeout is still a forced stop, so inspect the node logs and
+startup recovery before treating an interrupted upgrade as healthy. Later
+containers created by this release also carry the 16-minute stop grace period.
 
 Fresh installs assume zero miner sources. Initial install and chain sync must
 work with no ASICs or Stratum miners configured; operators can opt in to the
@@ -171,6 +194,12 @@ Configure complete P2P multiaddrs with peer IDs in `.env` or `node.conf`.
 `BOOTSTRAP_PEER_ADDRESSES` and `node.conf` `addpeer` lines are ordinary startup
 peers; address class is not a sync mode, priority class, or eligibility signal.
 
+DHT discovery can fail when the peers responsible for a discovery record
+withhold it. Operators who can maintain trusted peer identities can avoid DHT
+discovery with the node's `--p2pstaticpeersonly` flag and explicitly configured
+peer multiaddrs. Use at least two independent, fresh peers; this mode cannot
+discover replacements automatically if those peers become unavailable.
+
 During upgrades, `ops/update-local-peers.py` imports any existing
 address-bucket values only long enough to normalize complete P2P multiaddrs
 into `BDAG_FASTSYNC_PEERS`, then clears those bucket values. Do not add new LAN,
@@ -227,9 +256,32 @@ before using the data.
 
 ## Runtime Stability Defaults
 
-No-miner deployments are sync-only by default: `BDAG_ENABLE_NODE_MINING=0`,
-`BDAG_NODE_MODULES=Blockdag,miner`, and an empty `BDAG_NODE_MINING_ARGS`. Enable node
-mining/template flags only when real miners are attached. Do not add unsynced
+Fresh pool installations enable template support, while readiness gates prevent
+mining until the node is synced and its peers are healthy. The pool profile
+creates a private wallet in `pool-wallet/.env` on first startup
+and reuses it on later starts. Protect and back up that file: losing its key can
+make its funds unrecoverable. A producer authorizing with its own address (or
+`address.worker`) is credited to that address. An empty or worker-only name
+uses the pool wallet; malformed address-like names are rejected. Accounting
+outages do not stop mining by default. Shares that cannot be recorded may remain
+unallocated to producers, while existing recorded credits are preserved.
+
+To use an existing key for a new installation, put its raw hexadecimal private
+key in an owner-only file and run `scripts/prepare-pool-wallet.sh` with
+`POOL_IMPORT_KEY_FILE` set to that file. Use new private `POOL_WALLET_DIR` and
+`POOL_REWARD_RUNTIME_DIR` directories and a separate `POOL_STACK_ENV` when
+preparing a replacement wallet. Preserve the old wallet and existing credits
+when switching the live configuration; never put a key on the command
+line or in logs. The helper refuses to overwrite an existing wallet or silently
+change a configured address.
+
+The node supervisor is given 15 minutes to flush on shutdown, and the container
+is allowed 16 minutes before a forced stop. On restart the node validates an
+unclean block-apply marker and attempts its guarded EVM state recovery. If the
+paired databases cannot be validated, startup preserves them for a verified
+recovery instead of automatically replacing them with a snapshot or clearing
+data. When miners are configured, the runtime enables
+templates for that wallet. Do not add unsynced
 mining bypass flags; readiness gates must fail closed until node sync and P2P
 freshness are healthy. The dashboard, status sampler, sync coordinator,
 30-minute mining guard, node child guard, P2P guard, local peers, and
@@ -350,7 +402,7 @@ The release builder also runs `scripts/verify-release-architecture.py` before
 image assembly so ARM64 packages cannot silently receive AMD64 binaries; the
 checker reads binary headers directly so it can be used from Linux build hosts.
 
-The dashboard UI and status API are normally exposed on host port `8088`.
+The dashboard UI and status API listen on localhost port `8088` by default.
 Global production data must be sourced from native BlockDAG chain RPC
 `getBlockCount`/ordered block/coinbase calls. EVM RPC belongs to wallet balance
 views only. The packaged redis-dash UI on `DASHBOARD_HOST_PORT` is the

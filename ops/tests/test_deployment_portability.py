@@ -101,7 +101,7 @@ root 41658 41563 0 16:41 ? 00:00:00 /run/rosetta/rosetta /usr/sbin/runuser runus
         self.assertIn("BDAG_DASHBOARD_LOG_SOURCE: ${BDAG_DASHBOARD_LOG_SOURCE:-docker}", compose)
         self.assertIn("BDAG_POOL_URL: ${BDAG_POOL_URL:-}", compose)
         self.assertIn("${BDAG_HOST_ARP_TABLE_PATH:-/proc/net/arp}:/host/proc/net/arp:ro", compose)
-        self.assertIn("ADDR: ${DASHBOARD_LISTEN:-0.0.0.0:8088}", compose)
+        self.assertIn("ADDR: ${DASHBOARD_LISTEN:-127.0.0.1:8088}", compose)
 
     def test_release_runtime_excludes_retired_collector_and_cpu_miner(self) -> None:
         compose = (ROOT_DIR / "docker-compose.yml").read_text(encoding="utf-8")
@@ -138,7 +138,8 @@ root 41658 41563 0 16:41 ? 00:00:00 /run/rosetta/rosetta /usr/sbin/runuser runus
         workflow = (ROOT_DIR / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
         agents = (ROOT_DIR / "AGENTS.md").read_text(encoding="utf-8")
 
-        self.assertIn("BlockdagEngineering/redis-dash", workflow)
+        self.assertRegex(workflow, r"DASHBOARD_REPO:.*['\"][^'\"]+/redis-dash['\"]")
+        self.assertIn("repository: ${{ env.DASHBOARD_REPO }}", workflow)
         self.assertIn("BlockdagEngineering/node-dashboard", workflow)
         self.assertIn("verify_repo redis-dash src/dashboard/main.go", workflow)
         self.assertIn("verify_repo node-dashboard src/node-dashboard/main.go", workflow)
