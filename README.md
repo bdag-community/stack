@@ -111,6 +111,20 @@ images and brings up the selected services together rather than sequencing
 them itself: node and pool start concurrently, and poolworker gates its own
 startup on node health instead of waiting for an installer phase to do it.
 
+For the first upgrade from a release that did not configure a long shutdown
+grace period, build the replacement first, then explicitly give the existing
+node enough time to flush during recreation:
+
+```bash
+scripts/bdag-low-io-build.sh
+docker compose up -d --no-build --timeout 960
+```
+
+Run these commands from the installed stack directory with its existing `.env`
+and data mounts. A timeout is still a forced stop, so inspect the node logs and
+startup recovery before treating an interrupted upgrade as healthy. Later
+containers created by this release also carry the 16-minute stop grace period.
+
 Fresh installs assume zero miner sources. Initial install and chain sync must
 work with no ASICs or Stratum miners configured; operators can opt in to the
 miner wizard after sync and may configure 0..N miner sources. The RC must not
