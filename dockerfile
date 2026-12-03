@@ -15,7 +15,7 @@
 FROM ubuntu:24.04 AS node
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    ca-certificates tzdata curl zstd \
+    ca-certificates tzdata curl zstd util-linux \
  && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -r bdagStack && useradd -r -g bdagStack -d /var/lib/bdagStack -m bdagStack

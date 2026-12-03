@@ -618,9 +618,20 @@ maybe_http_snapshot_bootstrap() {
   data_parent="${data_parent:-/var/lib/bdagStack/node}"
   data_dir="$(network_datadir "$data_parent" "$network")"
 
-  if [ -d "$data_dir/BdagChain" ]; then
+  # Never treat a partial or damaged paired database as an empty installation.
+  # Intact pairs go straight to the node's guarded startup recovery.
+  if [ -d "$data_dir/BdagChain" ] && [ ! -L "$data_dir/BdagChain" ] &&
+     [ -d "$data_dir/bdageth" ] && [ ! -L "$data_dir/bdageth" ] &&
+     [ ! -L "$data_dir/metaData" ]; then
     return 0
   fi
+  local part
+  for part in BdagChain bdageth metaData; do
+    if [ -e "$data_dir/$part" ] || [ -L "$data_dir/$part" ]; then
+      log "incomplete or unsafe paired chain data at $data_dir; preserving it for verified recovery"
+      return 1
+    fi
+  done
 
   archive="$data_dir/snapshot.bdsnap"
   mkdir -p "$data_dir"
@@ -691,6 +702,10 @@ if [ "$(basename "${1:-}")" = "nodeworker" ] && ! nodeworker_arg_present "health
   set -- "${args[@]}"
 fi
 
+if [ "$(basename "${1:-}")" = "nodeworker" ] && ! nodeworker_arg_present "shutdown-timeout" "$@"; then
+  set -- "$@" "--shutdown-timeout=15m"
+fi
+
 if [ "$(basename "${1:-}")" = "nodeworker" ] && ! nodeworker_arg_present "health.probe-interval" "$@"; then
   args=("$@")
   args+=("--health.probe-interval=${BDAG_NODEWORKER_HEALTH_PROBE_INTERVAL:-2s}")
@@ -730,6 +745,6 @@ if [ "$(id -u)" = 0 ]; then
       fi
     done
   fi
-  exec runuser -u bdagStack -g bdagStack -- "$@"
+  exec setpriv --reuid bdagStack --regid bdagStack --clear-groups -- "$@"
 fi
 exec "$@"

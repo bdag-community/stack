@@ -242,10 +242,31 @@ before using the data.
 
 ## Runtime Stability Defaults
 
-Deployments without configured or connected miners are sync-only by default.
-The pool profile creates a private wallet in `pool-wallet/.env` on first startup
+Fresh pool installations enable template support, while readiness gates prevent
+mining until the node is synced and its peers are healthy. The pool profile
+creates a private wallet in `pool-wallet/.env` on first startup
 and reuses it on later starts. Protect and back up that file: losing its key can
-make its funds unrecoverable. When miners are configured, the runtime enables
+make its funds unrecoverable. A producer authorizing with its own address (or
+`address.worker`) is credited to that address. An empty or worker-only name
+uses the pool wallet; malformed address-like names are rejected. Accounting
+outages do not stop mining by default. Shares that cannot be recorded may remain
+unallocated to producers, while existing recorded credits are preserved.
+
+To use an existing key for a new installation, put its raw hexadecimal private
+key in an owner-only file and run `scripts/prepare-pool-wallet.sh` with
+`POOL_IMPORT_KEY_FILE` set to that file. Use new private `POOL_WALLET_DIR` and
+`POOL_REWARD_RUNTIME_DIR` directories and a separate `POOL_STACK_ENV` when
+preparing a replacement wallet. Preserve the old wallet and existing credits
+when switching the live configuration; never put a key on the command
+line or in logs. The helper refuses to overwrite an existing wallet or silently
+change a configured address.
+
+The node supervisor is given 15 minutes to flush on shutdown, and the container
+is allowed 16 minutes before a forced stop. On restart the node validates an
+unclean block-apply marker and attempts its guarded EVM state recovery. If the
+paired databases cannot be validated, startup preserves them for a verified
+recovery instead of automatically replacing them with a snapshot or clearing
+data. When miners are configured, the runtime enables
 templates for that wallet. Do not add unsynced
 mining bypass flags; readiness gates must fail closed until node sync and P2P
 freshness are healthy. The dashboard, status sampler, sync coordinator,

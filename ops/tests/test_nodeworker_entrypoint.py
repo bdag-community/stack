@@ -228,13 +228,42 @@ class NodeworkerEntrypointTest(unittest.TestCase):
     def test_entrypoint_prepares_runtime_config_before_privilege_drop(self) -> None:
         entrypoint = ENTRYPOINT.read_text(encoding="utf-8")
         prepare_index = entrypoint.index("prepare_runtime_configfile \"$@\"")
-        runuser_index = entrypoint.index("exec runuser -u bdagStack -g bdagStack -- \"$@\"")
+        exec_index = entrypoint.index("exec setpriv --reuid bdagStack --regid bdagStack --clear-groups -- \"$@\"")
 
         self.assertIn("rewrite_node_args_configfile", entrypoint)
         self.assertIn("runuser -u bdagStack -g bdagStack -- test -r \"$config_file\"", entrypoint)
         self.assertIn("chown bdagStack:bdagStack \"$runtime_config\"", entrypoint)
         self.assertIn("chmod 0600 \"$runtime_config\"", entrypoint)
-        self.assertLess(prepare_index, runuser_index)
+        self.assertLess(prepare_index, exec_index)
+
+    def test_default_shutdown_timeout(self) -> None:
+        self.assert_stdout_contains(self.run_entrypoint({}), "--shutdown-timeout=15m")
+
+    def test_snapshot_bootstrap_preserves_partial_pairs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "mainnet"
+            data.mkdir()
+            marker = root / "imported"
+            node = root / "node"
+            node.write_text(f"#!/bin/sh\ntouch '{marker}'\n", encoding="utf-8")
+            node.chmod(0o755)
+            (data / "snapshot.bdsnap").write_text("snapshot", encoding="utf-8")
+            script = 'source <(sed "/^node_start_guard$/,$ d" "$1"); maybe_http_snapshot_bootstrap nodeworker "--node-binary=$2" "--node-args=--datadir=$3"'
+            env = {"PATH": os.environ.get("PATH", ""), "BDAG_SNAPSHOT_NODE_BINARY": str(node)}
+            for part in ("BdagChain", "bdageth", "metaData"):
+                path = data / part
+                path.write_text("preserve", encoding="utf-8")
+                result = subprocess.run(["bash", "-c", script, "test", str(ENTRYPOINT), str(node), str(root)], env=env, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, part)
+                self.assertEqual(path.read_text(), "preserve")
+                self.assertFalse(marker.exists())
+                path.unlink()
+            (data / "BdagChain").mkdir()
+            (data / "bdageth").mkdir()
+            result = subprocess.run(["bash", "-c", script, "test", str(ENTRYPOINT), str(node), str(root)], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":

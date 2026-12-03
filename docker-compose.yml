@@ -96,6 +96,7 @@ services:
     # readiness and mining readiness, and restarts the child itself. Docker only
     # has to recover a container that died outright.
     restart: unless-stopped
+    stop_grace_period: 16m
     logging: *mining-logging
     network_mode: host
     depends_on:
@@ -122,7 +123,7 @@ services:
       BDAG_NODE_DEBUG_LEVEL: ${BDAG_NODE_DEBUG_LEVEL:-warn}
       BDAG_NODE_NO_FILE_LOGGING: ${BDAG_NODE_NO_FILE_LOGGING:-1}
       BDAG_NODE_OBSOLETE_HEIGHT: ${BDAG_NODE_OBSOLETE_HEIGHT:-20}
-      BDAG_ENABLE_NODE_MINING: ${BDAG_ENABLE_NODE_MINING:-0}
+      BDAG_ENABLE_NODE_MINING: ${BDAG_ENABLE_NODE_MINING:-1}
       BDAG_NODE_MODULES: ${BDAG_NODE_MODULES:-Blockdag,miner}
       BDAG_NODE_MINING_ARGS: ${BDAG_NODE_MINING_ARGS:-}
       MINING_POOL_ADDRESS: ${MINING_POOL_ADDRESS:-}
@@ -242,8 +243,6 @@ services:
       - /tmp:size=${BDAG_CONTAINER_TMPFS_SIZE:-128m},mode=1777
       - /var/tmp:size=${BDAG_CONTAINER_TMPFS_SIZE:-128m},mode=1777
     depends_on:
-      pool-db: { condition: service_healthy }
-      pool-schema: { condition: service_completed_successfully }
       pool-wallet: { condition: service_completed_successfully }
     environment:
       TMPDIR: /tmp
@@ -256,6 +255,7 @@ services:
       POOL_RPC_BACKENDS: ${POOL_RPC_BACKENDS:-}
       POOL_RUNTIME_ADMIN_ENABLED: ${POOL_RUNTIME_ADMIN_ENABLED:-true}
       PG_URL:       ${PG_URL:-postgres://${POSTGRES_USER:-bdag_pool}:${POSTGRES_PASSWORD}@${POOL_DB_HOST:-127.0.0.1}:${POOL_DB_PORT:-55432}/${POSTGRES_DB:-bdagpool}?sslmode=disable}
+      POOL_ACCOUNTING_BEST_EFFORT: ${POOL_ACCOUNTING_BEST_EFFORT:-1}
       # Stratum listen (inside container) — from root .env
       POOL_BIND_ADDR:     ${POOL_BIND_ADDR:-0.0.0.0:3334}
       NODE_RPC_USER:      ${NODE_RPC_USER:-}

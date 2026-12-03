@@ -12,7 +12,16 @@ for path in "$wallet_dir" "$runtime_dir"; do
   [[ -d $path && $(stat -c '%u:%a' "$path") == "$(id -u):700" ]] || { echo 'Pool directories must be private and owned by the current user.' >&2; exit 1; }
 done
 [[ -x $root/bin/pool-wallet-init ]] || { echo 'Build or install bin/pool-wallet-init first.' >&2; exit 1; }
-if [[ ! -e $wallet_dir/.env ]]; then "$root/bin/pool-wallet-init" --env "$wallet_dir/.env"; fi
+if [[ ! -e $wallet_dir/.env && ! -L $wallet_dir/.env ]]; then
+  if [[ -n ${POOL_IMPORT_KEY_FILE:-} ]]; then
+    "$root/bin/pool-wallet-init" --env "$wallet_dir/.env" --import-key-file "$POOL_IMPORT_KEY_FILE"
+  else
+    "$root/bin/pool-wallet-init" --env "$wallet_dir/.env"
+  fi
+elif [[ -n ${POOL_IMPORT_KEY_FILE:-} ]]; then
+  echo 'A wallet already exists; choose a new wallet directory for import.' >&2
+  exit 1
+fi
 [[ -f $wallet_dir/.env && ! -L $wallet_dir/.env && $(stat -c '%u:%a' "$wallet_dir/.env") == "$(id -u):600" ]] || { echo 'Pool wallet file must be private and owned by the current user.' >&2; exit 1; }
 python3 - "$wallet_dir" "$runtime_dir" "$env_path" "$root/.env.example" <<'PY'
 import os,pathlib,re,stat,sys,tempfile
