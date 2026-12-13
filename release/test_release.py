@@ -44,17 +44,19 @@ class ReleaseChecks(unittest.TestCase):
                 check.create(self.policy,self.v)
 
     def test_producer_check(self):
-        steps=[{"uses":"actions/setup-go@v5","with":{"go-version":"$"+"{{ env.GO_VERSION }}"}}]
-        for role,row in self.policy["components"].items():
-            if row["checkout"]:
-                steps.append({"uses":"actions/checkout@v4","with":{
-                    "path":row["checkout"],"repository":self.doc["components"][role]["repository"],"ref":"1"*40}})
-        matrix=[{"target":cpu,"goarch":cpu.split("-")[1]} for cpu in self.policy["targets"]]
-        data={"env":{"GO_VERSION":self.doc["go"],"TARGET_RELEASE_REPO":self.policy["destination"]},
-              "jobs":{"build-and-package":{"steps":steps,"strategy":{"matrix":{"include":matrix}}}}}
-        self.assertEqual(check.inspect_build(self.policy,data,self.doc),[])
-        steps[-1]["with"]["ref"]="develop"
-        self.assertTrue(check.inspect_build(self.policy,data,self.doc))
+        for route in ("build.yml","dev-release.yml"):
+            workflow=check.ROOT/".github/workflows"/route
+            data=check.yaml.load(workflow.read_bytes(),Loader=check.yaml.BaseLoader)
+            self.assertEqual(check.inspect_build(self.policy,data,self.doc),[])
+            steps=data["jobs"]["build-and-package"]["steps"]
+            for step in steps:
+                cfg=step.get("with",{})
+                if "repository" not in cfg:
+                    continue
+                with self.subTest(route=route,path=cfg["path"]):
+                    for key,wrong in (("ref","main"),("ref","9"*40),("repository","other/pool")):
+                        with patch.dict(cfg,{key:wrong}):
+                            self.assertTrue(check.inspect_build(self.policy,data,self.doc))
 
     def test_permissions_and_disabled_workflows(self):
         def fetch(path):

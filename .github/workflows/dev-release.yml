@@ -11,16 +11,16 @@ permissions:
   contents: write
 
 env:
-  GO_VERSION: "1.26.x"
+  GO_VERSION: "1.26.9"
+  GOTOOLCHAIN: local
   GOFLAGS: "-buildvcs=false"
   PACKAGE_NAME: "pool-stack-docker"
   RELEASE_CHANNEL: "develop"
-  COMPONENT_REF: "develop"
-  TARGET_RELEASE_REPO: "BlockdagEngineering/bdag-stack-releases"
+  TARGET_RELEASE_REPO: "bdag-community/bdag-stack-releases"
 
 jobs:
   validate-dev-release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.value }}
     steps:
@@ -59,7 +59,7 @@ jobs:
           echo "value=${VERSION}" >> "$GITHUB_OUTPUT"
 
   build-and-package:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: validate-dev-release
     strategy:
       fail-fast: false
@@ -77,39 +77,56 @@ jobs:
       - name: Checkout packaging repo
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - name: Checkout private blockdag repo
+      - name: Resolve reviewed component revisions before checkout
+        id: pins
+        env:
+          RELEASE_TAG: ${{ needs.validate-dev-release.outputs.version }}
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN || github.token }}
+        run: python3 -B release/inputs.py resolve "$RELEASE_TAG"
+
+      - name: Checkout Community core
         uses: actions/checkout@v4
         with:
-          repository: BlockdagEngineering/blockdag-corechain
+          repository: bdag-community/blockdag-corechain
           token: ${{ secrets.PRIVATE_REPO_TOKEN || github.token }}
+          persist-credentials: false
           path: src/blockdag-node
-          ref: develop
+          ref: ${{ steps.pins.outputs.core }}
 
-      - name: Checkout private mining pool repo
+      - name: Checkout Community pool
         uses: actions/checkout@v4
         with:
-          repository: BlockdagEngineering/pool
+          repository: bdag-community/pool
           token: ${{ secrets.PRIVATE_REPO_TOKEN || github.token }}
+          persist-credentials: false
           path: src/pool
-          ref: develop
+          ref: ${{ steps.pins.outputs.pool }}
 
-      - name: Checkout dashboard repo
+      - name: Checkout Community dashboard
         uses: actions/checkout@v4
         with:
-          repository: BlockdagEngineering/redis-dash
+          repository: bdag-community/redis-dash
           token: ${{ secrets.PRIVATE_REPO_TOKEN || github.token }}
+          persist-credentials: false
           path: src/dashboard
-          ref: develop
+          ref: ${{ steps.pins.outputs.dashboard }}
 
-      - name: Checkout node-only dashboard repo
+      - name: Checkout Community node-dashboard
         uses: actions/checkout@v4
         with:
-          repository: BlockdagEngineering/node-dashboard
+          repository: bdag-community/node-dashboard
           token: ${{ secrets.PRIVATE_REPO_TOKEN || github.token }}
+          persist-credentials: false
           path: src/node-dashboard
-          ref: develop
+          ref: ${{ steps.pins.outputs.node_dashboard }}
+
+      - name: Verify exact checkout commits and trees before compiling
+        env:
+          RELEASE_TAG: ${{ needs.validate-dev-release.outputs.version }}
+        run: python3 -B release/inputs.py verify "$RELEASE_TAG"
 
       - name: Verify upstream checkouts
         shell: bash
@@ -127,28 +144,14 @@ jobs:
             echo "::error::Upstream checkout '$name' missing expected files: $*"
             return 1
           }
-          verify_develop_checkout() {
-            local name="$1" path="$2" branch head develop_head
-            head="$(git -C "$path" rev-parse HEAD)"
-            branch="$(git -C "$path" rev-parse --abbrev-ref HEAD)"
-            develop_head="$(
-              git -C "$path" rev-parse refs/remotes/origin/develop 2>/dev/null \
-                || git -C "$path" rev-parse refs/heads/develop 2>/dev/null
-            )"
-            if [[ -z "$develop_head" || "$head" != "$develop_head" ]]; then
-              echo "::error::Upstream checkout '$name' is not the develop head."
-              return 1
-            fi
-            echo "ok: $name develop ${head:0:12} (${branch})"
-          }
           verify_repo blockdag-corechain src/blockdag-node/cmd/bdag/bdag.go
           verify_repo pool src/pool/cmd/pool/main.go
+          verify_repo pool-wallet-init src/pool/cmd/pool-wallet-init/main.go
+          verify_repo pool-payer src/pool/cmd/pool-payer/main.go
+          verify_repo pool-schema-init src/pool/cmd/pool-schema-init/main.go
+          verify_repo dashboard-api src/pool/cmd/dashboard-api/main.go
           verify_repo redis-dash src/dashboard/main.go
           verify_repo node-dashboard src/node-dashboard/main.go
-          verify_develop_checkout blockdag-corechain src/blockdag-node
-          verify_develop_checkout pool src/pool
-          verify_develop_checkout redis-dash src/dashboard
-          verify_develop_checkout node-dashboard src/node-dashboard
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -167,6 +170,8 @@ jobs:
           sudo apt-get install -y "${packages[@]}"
 
       - name: Build blockdag-node
+        env:
+          RELEASE_TAG: ${{ needs.validate-dev-release.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
@@ -176,9 +181,15 @@ jobs:
             GOARCH=${{ matrix.goarch }}
             CGO_ENABLED=1
             CC=${{ matrix.cc }}
-            GOFLAGS=-buildvcs=false
+            GOFLAGS=-buildvcs=true
           )
-          env "${common_env[@]}" make bdag nodeworker
+          env "${common_env[@]}" make RELEASE_TAG="node-${RELEASE_TAG#stack-}" bdag-build nodeworker
+          revision="$(git rev-parse HEAD)"
+          for exe in build/bin/bdag build/bin/nodeworker; do
+            metadata="$(go version -m "$exe")"
+            grep -Fxq $'\tbuild\tvcs.revision='"$revision" <<<"$metadata"
+            grep -Fxq $'\tbuild\tvcs.modified=false' <<<"$metadata"
+          done
           mkdir -p ../../bin
           cp -f ./build/bin/bdag ../../bin/blockdag-node
           cp -f ./build/bin/nodeworker ../../bin/nodeworker
@@ -196,13 +207,19 @@ jobs:
             GOFLAGS=-buildvcs=false
           )
           env "${common_env[@]}" go build -buildvcs=false -trimpath -o build/bin/pool ./cmd/pool
-          env "${common_env[@]}" go build -buildvcs=false -trimpath -o build/bin/dashboard-api ./cmd/dashboard-api
           # poolworker is pure stdlib; build it without cgo so it stays static.
           env GOOS=linux GOARCH=${{ matrix.goarch }} CGO_ENABLED=0 GOFLAGS=-buildvcs=false \
             go build -trimpath -o build/bin/poolworker ./cmd/poolworker
+          env "${common_env[@]}" go build -buildvcs=false -trimpath -o build/bin/dashboard-api ./cmd/dashboard-api
           cp -f ./build/bin/pool ../../bin/mining-pool
-          cp -f ./build/bin/dashboard-api ../../bin/dashboard-api
+          env "${common_env[@]}" go build -buildvcs=false -trimpath -o build/bin/pool-wallet-init ./cmd/pool-wallet-init
+          env "${common_env[@]}" go build -buildvcs=false -trimpath -o build/bin/pool-payer ./cmd/pool-payer
+          env "${common_env[@]}" go build -buildvcs=false -trimpath -o build/bin/pool-schema-init ./cmd/pool-schema-init
           cp -f ./build/bin/poolworker ../../bin/poolworker
+          cp -f ./build/bin/pool-wallet-init ../../bin/pool-wallet-init
+          cp -f ./build/bin/pool-payer ../../bin/pool-payer
+          cp -f ./build/bin/pool-schema-init ../../bin/pool-schema-init
+          cp -f ./build/bin/dashboard-api ../../bin/dashboard-api
 
       - name: Build dashboard
         shell: bash
@@ -221,7 +238,7 @@ jobs:
             go build -trimpath -o ../../bin/node-dashboard .
 
       - name: Ensure executables
-        run: chmod +x bin/blockdag-node bin/nodeworker bin/mining-pool bin/poolworker bin/dashboard-api bin/dashboard bin/node-dashboard
+        run: chmod +x bin/blockdag-node bin/nodeworker bin/mining-pool bin/poolworker bin/dashboard-api bin/dashboard bin/node-dashboard bin/pool-wallet-init bin/pool-payer bin/pool-schema-init
 
       - name: Verify release architecture
         shell: bash
@@ -233,12 +250,15 @@ jobs:
             bin/poolworker \
             bin/dashboard-api \
             bin/dashboard \
-            bin/node-dashboard
+            bin/node-dashboard \
+            bin/pool-wallet-init \
+            bin/pool-payer \
+            bin/pool-schema-init
 
       - name: Generate checksums
         shell: bash
         run: |
-          sha256sum bin/blockdag-node bin/nodeworker bin/mining-pool bin/poolworker bin/dashboard-api bin/dashboard bin/node-dashboard > checksums.txt
+          sha256sum bin/blockdag-node bin/nodeworker bin/mining-pool bin/poolworker bin/dashboard-api bin/dashboard bin/node-dashboard bin/pool-wallet-init bin/pool-payer bin/pool-schema-init > checksums.txt
 
       - name: Validate compose
         shell: bash
@@ -297,7 +317,8 @@ jobs:
           for name, path in repos.items():
               sources[name] = {
                   "path": path,
-                  "ref": "develop",
+                  "ref": git(path, "rev-parse", "HEAD"),
+                  "tree": git(path, "rev-parse", "HEAD^{tree}"),
                   "head": git(path, "rev-parse", "HEAD"),
                   "remote": git(path, "config", "--get", "remote.origin.url"),
                   "dirty": bool(git(path, "status", "--porcelain")),
@@ -359,7 +380,9 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    runs-on: ubuntu-latest
+    # Never publish unsigned builds of the coordinated release.
+    if: ${{ !startsWith(needs.validate-dev-release.outputs.version, 'stack-dev-v0.2.0-') }}
+    runs-on: ubuntu-24.04
     needs:
       - validate-dev-release
       - build-and-package
@@ -429,7 +452,7 @@ jobs:
           VERSION="${{ needs.validate-dev-release.outputs.version }}"
           echo "${VERSION}" > release-assets/version.txt
           cat > release-assets/release-notes.md <<EOF
-          Develop prerelease built from the develop branch of the stack and component repositories.
+          Develop prerelease built from the recorded Stack commit and locked component revisions.
 
           Version: ${VERSION}
           Channel: develop

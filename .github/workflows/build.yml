@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version, e.g. v1.2.3"
+        description: "Release tag, e.g. stack-v1.2.3"
         required: true
   push:
     tags:
@@ -14,23 +14,16 @@ permissions:
   contents: write
 
 env:
-  GO_VERSION: "1.26.x"
+  GO_VERSION: "1.26.9"
+  GOTOOLCHAIN: local
   GOFLAGS: "-buildvcs=false"
   PACKAGE_NAME: "pool-stack-docker"
-  # All of the below are overridable per-repo via Settings > Secrets and
-  # variables > Actions > Variables (e.g. bem-amado/stack points these at its
-  # own personal mirrors while staging changes) rather than editing the
-  # literals here.
-  TARGET_RELEASE_REPO: BlockdagEngineering/bdag-releases
-  BLOCKDAG_NODE_REPO: ${{ vars.BLOCKDAG_NODE_REPO || 'BlockdagEngineering/blockdag-corechain' }}
-  POOL_REPO: ${{ vars.POOL_REPO || 'BlockdagEngineering/pool' }}
-  DASHBOARD_REPO: ${{ vars.DASHBOARD_REPO || 'BlockdagEngineering/redis-dash' }}
-  NODE_DASHBOARD_REPO: ${{ vars.NODE_DASHBOARD_REPO || 'BlockdagEngineering/node-dashboard' }}
+  TARGET_RELEASE_REPO: bdag-community/bdag-stack-releases
 
 jobs:
   build-and-package:
     # ubuntu-latest (~24.04) matches dockerfile-* ubuntu:24.04 runtime glibc.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -47,51 +40,72 @@ jobs:
       - name: Determine version
         id: version
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ github.event.inputs.version }}"
+            VERSION="$INPUT_VERSION"
           fi
+          [[ "$VERSION" =~ ^stack-v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          [[ -z "$INPUT_VERSION" || "$INPUT_VERSION" == "$VERSION" ]]
           echo "value=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout packaging repo
         uses: actions/checkout@v4
-      # Use PRIVATE_REPO_TOKEN when set (PAT with Contents: Read on private repos).
-      # If unset, falls back to github.token (works only if org allows this workflow to read those private repos).
-      - name: Checkout private blockdag repo
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Resolve reviewed component revisions before checkout
+        id: pins
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.value }}
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN || github.token }}
+        run: python3 -B release/inputs.py resolve "$RELEASE_TAG"
+
+      - name: Checkout Community core
         uses: actions/checkout@v4
         with:
-          repository: ${{ env.BLOCKDAG_NODE_REPO }}
+          repository: bdag-community/blockdag-corechain
           token: ${{ secrets.PRIVATE_REPO_TOKEN || github.token }}
+          persist-credentials: false
           path: src/blockdag-node
-          ref: main
-          fetch-depth: 0
-          fetch-tags: true
+          ref: ${{ steps.pins.outputs.core }}
 
-      - name: Checkout private mining pool repo
+      - name: Checkout Community pool
         uses: actions/checkout@v4
         with:
-          repository: ${{ env.POOL_REPO }}
+          repository: bdag-community/pool
           token: ${{ secrets.PRIVATE_REPO_TOKEN || github.token }}
+          persist-credentials: false
           path: src/pool
-          ref: main
+          ref: ${{ steps.pins.outputs.pool }}
 
-      - name: Checkout dashboard repo
+      - name: Checkout Community dashboard
         uses: actions/checkout@v4
         with:
-          repository: ${{ env.DASHBOARD_REPO }}
+          repository: bdag-community/redis-dash
           token: ${{ secrets.PRIVATE_REPO_TOKEN || github.token }}
+          persist-credentials: false
           path: src/dashboard
-          ref: main
+          ref: ${{ steps.pins.outputs.dashboard }}
 
-      - name: Checkout node-only dashboard repo
+      - name: Checkout Community node-dashboard
         uses: actions/checkout@v4
         with:
-          repository: ${{ env.NODE_DASHBOARD_REPO }}
+          repository: bdag-community/node-dashboard
           token: ${{ secrets.PRIVATE_REPO_TOKEN || github.token }}
+          persist-credentials: false
           path: src/node-dashboard
-          ref: main
+          ref: ${{ steps.pins.outputs.node_dashboard }}
+
+      - name: Verify exact checkout commits and trees before compiling
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.value }}
+        run: python3 -B release/inputs.py verify "$RELEASE_TAG"
 
       - name: Verify upstream checkouts
         shell: bash
@@ -112,6 +126,10 @@ jobs:
           verify_repo blockdag-corechain src/blockdag-node/cmd/bdag/bdag.go
           verify_repo pool src/pool/cmd/pool/main.go
           verify_repo pool src/pool/cmd/poolworker/main.go
+          verify_repo pool-wallet-init src/pool/cmd/pool-wallet-init/main.go
+          verify_repo pool-payer src/pool/cmd/pool-payer/main.go
+          verify_repo pool-schema-init src/pool/cmd/pool-schema-init/main.go
+          verify_repo dashboard-api src/pool/cmd/dashboard-api/main.go
           verify_repo redis-dash src/dashboard/main.go
           verify_repo node-dashboard src/node-dashboard/main.go
 
@@ -132,6 +150,8 @@ jobs:
           sudo apt-get install -y "${packages[@]}"
 
       - name: Build blockdag-node
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.value }}
         shell: bash
         run: |
           set -euo pipefail
@@ -141,9 +161,15 @@ jobs:
             GOARCH=${{ matrix.goarch }}
             CGO_ENABLED=1
             CC=${{ matrix.cc }}
-            GOFLAGS=-buildvcs=false
+            GOFLAGS=-buildvcs=true
           )
-          env "${common_env[@]}" make bdag nodeworker
+          env "${common_env[@]}" make RELEASE_TAG="node-${RELEASE_TAG#stack-}" bdag-build nodeworker
+          revision="$(git rev-parse HEAD)"
+          for exe in build/bin/bdag build/bin/nodeworker; do
+            metadata="$(go version -m "$exe")"
+            grep -Fxq $'\tbuild\tvcs.revision='"$revision" <<<"$metadata"
+            grep -Fxq $'\tbuild\tvcs.modified=false' <<<"$metadata"
+          done
           mkdir -p ../../bin
           cp -f ./build/bin/bdag ../../bin/blockdag-node
           cp -f ./build/bin/nodeworker ../../bin/nodeworker
@@ -166,7 +192,13 @@ jobs:
             go build -trimpath -o build/bin/poolworker ./cmd/poolworker
           env "${common_env[@]}" go build -buildvcs=false -trimpath -o build/bin/dashboard-api ./cmd/dashboard-api
           cp -f ./build/bin/pool ../../bin/mining-pool
+          env "${common_env[@]}" go build -buildvcs=false -trimpath -o build/bin/pool-wallet-init ./cmd/pool-wallet-init
+          env "${common_env[@]}" go build -buildvcs=false -trimpath -o build/bin/pool-payer ./cmd/pool-payer
+          env "${common_env[@]}" go build -buildvcs=false -trimpath -o build/bin/pool-schema-init ./cmd/pool-schema-init
           cp -f ./build/bin/poolworker ../../bin/poolworker
+          cp -f ./build/bin/pool-wallet-init ../../bin/pool-wallet-init
+          cp -f ./build/bin/pool-payer ../../bin/pool-payer
+          cp -f ./build/bin/pool-schema-init ../../bin/pool-schema-init
           cp -f ./build/bin/dashboard-api ../../bin/dashboard-api
 
       - name: Build dashboard
@@ -186,7 +218,7 @@ jobs:
             go build -trimpath -o ../../bin/node-dashboard .
 
       - name: Ensure executables
-        run: chmod +x bin/blockdag-node bin/nodeworker bin/mining-pool bin/poolworker bin/dashboard-api bin/dashboard bin/node-dashboard
+        run: chmod +x bin/blockdag-node bin/nodeworker bin/mining-pool bin/poolworker bin/dashboard-api bin/dashboard bin/node-dashboard bin/pool-wallet-init bin/pool-payer bin/pool-schema-init
 
       - name: Verify release architecture
         shell: bash
@@ -198,12 +230,15 @@ jobs:
             bin/poolworker \
             bin/dashboard-api \
             bin/dashboard \
-            bin/node-dashboard
+            bin/node-dashboard \
+            bin/pool-wallet-init \
+            bin/pool-payer \
+            bin/pool-schema-init
 
       - name: Generate checksums
         shell: bash
         run: |
-          sha256sum bin/blockdag-node bin/nodeworker bin/mining-pool bin/poolworker bin/dashboard-api bin/dashboard bin/node-dashboard > checksums.txt
+          sha256sum bin/blockdag-node bin/nodeworker bin/mining-pool bin/poolworker bin/dashboard-api bin/dashboard bin/node-dashboard bin/pool-wallet-init bin/pool-payer bin/pool-schema-init > checksums.txt
 
       - name: Validate compose (pool Dockerfile)
         shell: bash
@@ -277,7 +312,9 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    runs-on: ubuntu-latest
+    # Never publish unsigned builds of the coordinated release.
+    if: ${{ github.ref != 'refs/tags/stack-v0.2.0' && inputs.version != 'stack-v0.2.0' }}
+    runs-on: ubuntu-24.04
     needs: build-and-package
     env:
       GH_TOKEN: ${{ secrets.BDAG_STACK_RELEASES_TOKEN || secrets.PRIVATE_REPO_TOKEN }}
@@ -285,12 +322,17 @@ jobs:
       - name: Determine version
         id: version
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ github.event.inputs.version }}"
+            VERSION="$INPUT_VERSION"
           fi
+          [[ "$VERSION" =~ ^stack-v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          [[ -z "$INPUT_VERSION" || "$INPUT_VERSION" == "$VERSION" ]]
           echo "value=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout packaging repo

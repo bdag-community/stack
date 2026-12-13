@@ -1,5 +1,25 @@
 # Pool Stack Agent Notes
 
+## First action for every agent
+
+Before building or announcing a date, read [the release procedure](release/README.md).
+Run `python3 release/check.py plan`, then `python3 release/check.py doctor --github`
+and `python3 release/check.py check VERSION --github` for the proposed version.
+Review both workflow routes, the current destination, exact Stack and workflow
+revisions, the version manifest, every component's remote commit, Git tree and
+entry points, the compiler, both architectures and the complete runtime inventory.
+Verify the signing and publication route before spending time on a build.
+
+Fix each discrepancy immediately at its source. Compare against the tested
+inputs. Never resolve a missing commit by selecting a branch tip or by copying
+an arbitrary new digest into the manifest. If a source needs promotion, use its
+approved repository and review process. Keep the affected build on hold until
+the missing source or approval is available. Rerun the failed check and any
+checks affected by the correction. Record the previous result, change, proof
+and owner of any external dependency. Add a regression test for every new
+class of mismatch before closing it. Read the latest PR head again before
+merging and never start a release from an older draft.
+
 ## Agent skills
 
 ### Issue tracker

@@ -47,7 +47,7 @@ architecture:
 - `pool-stack-docker-<tag>-linux-arm64.zip`
 
 Each payload zip contains `bin/` (pre-built `blockdag-node`, `nodeworker`,
-`mining-pool`, `dashboard-api`, `dashboard`, and `node-dashboard`),
+`mining-pool`, `dashboard-api`, `dashboard`, `node-dashboard`, `pool-wallet-init`, `pool-schema-init` and `pool-payer`),
 `docker-compose.yml`, `dockerfile`, `.env.example`, `docker/`, `sql/`,
 `tools/`, `scripts/`, `ops/`, and the release metadata files
 `checksums.txt`, `release-payload.env`, and `version.txt`. Release images stage

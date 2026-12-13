@@ -32,6 +32,30 @@ Check signing readiness separately using the approved public fingerprint and a
 non-release test message. Confirm the producer can actually fetch the locked
 sources, including the installer. Decide the recovery route before scheduling.
 
+## Resolve drift before compiling
+
+The stable workflow uses stack-vX.Y.Z and the development workflow uses
+stack-dev-vX.Y.Z-rc.N. Both obtain component revisions from the corresponding
+release/versions/vX.Y.Z.json or release/versions/vX.Y.Z-rc.N.json. The Stack
+commit is the exact run and workflow commit. Check it separately from its
+own manifest to avoid a self-reference. A draft with missing fields stays on hold.
+
+| Observation | Correction and required proof |
+| --- | --- |
+| Older PR or moved branch | Compare the current PR head to the tested inputs. Replace the stale reference, then rerun the checks against that head. |
+| Missing remote revision | Promote the reviewed source through its owning repository. Verify the commit, tree and build paths with the identity used by the producer. Preserve private history. |
+| Wrong repository, compiler, workflow or target | Correct the selecting workflow and review the new digest. Rerun the program and regression suite. Never refresh hashes just to silence a failure. |
+| Locally different checkout | Preserve unrelated changes. Use a clean checkout and recheck HEAD, tree, origin and working files. |
+| Missing installer, runtime role or build entry | Repair the source mapping or build recipe first. Confirm all roles are built, architecture checked and hashed. |
+| Disabled workflow, missing approval or signer | Resolve the dependency with the maintainer. No fallback to a former repository or an unsigned release. |
+
+Record the first discrepancy, correction, evidence and remaining dependency.
+Add a regression control for the new case. A partial result never authorizes
+publication. A passing local doctor verifies workflow structure only. Use the
+version-specific online check too. In CI the resolver independently checks the
+remote identities before exporting any revision and verifies actual checkout
+identities again before compilation. No private build access is needed to install.
+
 ## Freeze the reviewed inputs
 
 ```sh
@@ -39,8 +63,7 @@ python3 release/check.py init v3.4.5
 python3 release/check.py check v3.4.5 --github
 ```
 
-Init creates release/versions/v3.4.5.json once. Fill the missing values. The
-Core and installer repository fields require explicit review when the policy
+Init creates release/versions/v3.4.5.json once. Fill the missing values. The installer repository requires explicit review when the policy
 has no canonical mapping. A snapshot repository may lack the required commit
 or build entry point. Use exact commits and trees, the Go patch version and
 SHA-256 references to the access, scope, recovery and signer decisions.

@@ -13,7 +13,7 @@ import zipfile
 try:
     import yaml
 except ImportError:
-    raise SystemExit("Install PyYAML in your build environment. See release/README.md.")
+    yaml = None  # The runtime resolver uses the standard library only.
 
 ROOT = Path(__file__).resolve().parent.parent
 POLICY = ROOT / "release/policy.json"
@@ -43,7 +43,8 @@ def version_path(version):
 
 def template(policy, version):
     return {
-        "schema": 1, "version": version, "tag": "stack-" + version,
+        "schema": 1, "version": version,
+        "tag": ("stack-dev-" if "-rc." in version else "stack-") + version,
         "policy_sha256": digest(POLICY), "go": None,
         "components": {k: {"repository": v["repository"], "commit": None, "tree": None}
                        for k, v in policy["components"].items()},
@@ -112,17 +113,30 @@ def inspect_build(policy, workflow, manifest=None):
     if (len(setup) != 1 or setup[0].get("go-version") != "$"+"{{ env.GO_VERSION }}"
             or "go-version-file" in setup[0]):
         errors.append("Go setup must use the pinned compiler")
+    if env.get("GOTOOLCHAIN") != "local":
+        errors.append("Go must not switch toolchains")
+    if any("TARGET_RELEASE_REPO" in scope.get("env", {}) for scope in [job, *steps]):
+        errors.append("job or step overrides the destination")
+    pins = [i for i, step in enumerate(steps) if step.get("id") == "pins"]
+    verifies = [i for i, step in enumerate(steps)
+                if step.get("run") == 'python3 -B release/inputs.py verify "$RELEASE_TAG"']
+    if len(pins) != 1 or steps[pins[0]].get("run") != 'python3 -B release/inputs.py resolve "$RELEASE_TAG"':
+        errors.append("missing version lock resolver")
+    if len(verifies) != 1:
+        errors.append("missing checkout comparison")
     rows = job["strategy"]["matrix"]["include"]
     if sorted((r["target"],r["goarch"]) for r in rows) != sorted((t,t.split("-")[1]) for t in policy["targets"]):
         errors.append("missing, duplicated or mismatched build target")
     paths = {c["checkout"]: k for k,c in policy["components"].items() if c["checkout"]}
     seen = set()
-    for step in steps:
+    for index, step in enumerate(steps):
         if not step.get("uses", "").startswith("actions/checkout@"):
             continue
         data = step.get("with", {})
         path = data.get("path")
         if not path and not data.get("repository"):
+            if data.get("ref") != "$"+"{{ github.sha }}" or (pins and index >= pins[0]):
+                errors.append("Stack must be the run commit before lock resolution")
             continue
         if path not in paths or path in seen:
             errors.append("unexpected or duplicate checkout " + str(path))
@@ -140,16 +154,23 @@ def inspect_build(policy, workflow, manifest=None):
         if not repo_name(repo) or (wanted is not None and repo != wanted):
             errors.append(key + " checkout repository is not the reviewed source")
         ref = str(data.get("ref", ""))
-        if not re.fullmatch(SHA, ref) or (manifest and ref != manifest["components"][key]["commit"]):
-            errors.append(key + " checkout must use the reviewed commit (found " + ref + ")")
+        if ref != "$"+"{{ steps.pins.outputs."+key.replace("-", "_")+" }}":
+            errors.append(key + " must use its own locked revision (found " + ref + ")")
+        if pins and verifies and not pins[0] < index < verifies[0]:
+            errors.append(key + " checkout outside revision checks")
     errors.extend("missing checkout " + p for p in sorted(set(paths)-seen))
+    for task in ("Ensure executables", "Verify release architecture", "Generate checksums"):
+        commands = [step.get("run","") for step in steps if step.get("name") == task]
+        names = re.findall(r"\bbin/([a-z0-9-]+)", commands[0]) if len(commands)==1 else []
+        if sorted(names) != sorted(policy["runtime"]):
+            errors.append(task+" differs from the runtime inventory")
     return errors
 
 
 def api(path):
     gh = shutil.which("gh") or shutil.which("gh.exe")
     require(gh, "GitHub CLI unavailable")
-    result = subprocess.run([gh,"api","--method","GET",path], capture_output=True, timeout=30)
+    result = subprocess.run([gh,"api","--method","GET",path], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     require(result.returncode == 0, "could not read " + path)
     return json.loads(result.stdout)
 
@@ -169,18 +190,27 @@ def check_access(policy, candidate=None, fetch=api):
         if state != "active":
             errors.append(name+" is "+state)
     if candidate:
-        for name, data in candidate["components"].items():
+        errors.extend(check_sources(policy, candidate, fetch))
+    return errors
+
+
+def check_sources(policy, candidate, fetch=api):
+    errors = []
+    for name, data in candidate["components"].items():
+        try:
+            config = policy["components"][name]
             repo, sha = data["repository"], data["commit"]
-            require(repo_name(repo) and re.fullmatch(SHA,sha),"invalid source identity")
+            require(repo_name(repo) and config["repository"] in (None,repo)
+                    and isinstance(sha,str) and re.fullmatch(SHA,sha), "invalid source identity")
             prefix = "repos/"+repo
-            try:
-                item = fetch(prefix+"/commits/"+sha)
-                require(item["sha"]==sha and item["commit"]["tree"]["sha"]==data["tree"],name+" tree mismatch")
-                entry = policy["components"][name]["entry"]
+            item = fetch(prefix+"/commits/"+sha)
+            require(item["sha"] == sha and item["commit"]["tree"]["sha"] == data["tree"],
+                    "commit or tree mismatch")
+            for entry in [config["entry"], *config.get("additional", [])]:
                 f = fetch(prefix+"/contents/"+entry+"?ref="+sha)
-                require(f["type"]=="file",name+" entry point not a file")
-            except ValueError as exc:
-                errors.append(name+": "+str(exc))
+                require(f["path"] == entry and f["type"] == "file", "missing build entry "+entry)
+        except (KeyError, ValueError, TypeError, subprocess.TimeoutExpired) as exc:
+            errors.append(name+": "+str(exc))
     return errors
 
 
@@ -223,6 +253,8 @@ def verify_files(policy, tag, folder, approved):
 
 
 def main():
+    if yaml is None:
+        sys.exit("Install PyYAML for local workflow inspection.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command",choices=["plan","doctor","init","check","files"],nargs="?",default="plan")
     parser.add_argument("version",nargs="?")
@@ -244,9 +276,14 @@ def main():
         manifest=read(version_path(args.version))
         errors.extend(check_manifest(policy,args.version,manifest))
     if args.github:
-        errors.extend(check_access(policy,manifest if not errors else None))
+        errors.extend(check_access(policy))
+        if manifest:
+            errors.extend(check_sources(policy,manifest))
     for filename in ("build.yml","dev-release.yml"):
-        workflow=yaml.load((ROOT/".github/workflows"/filename).read_bytes(),Loader=yaml.BaseLoader)
+        try:
+            workflow=yaml.load((ROOT/".github/workflows"/filename).read_bytes(),Loader=yaml.BaseLoader)
+        except yaml.YAMLError as exc:
+            raise ValueError("invalid workflow "+filename) from exc
         if "build-and-package" in workflow["jobs"]:
             errors.extend(filename+": "+e for e in inspect_build(policy,workflow,manifest))
         elif filename=="build.yml" or workflow["jobs"].get("ordinary-payloads",{}).get("uses")!="./.github/workflows/build.yml":
@@ -264,5 +301,5 @@ def main():
 if __name__=="__main__":
     try:
         sys.exit(main())
-    except (OSError,ValueError,AttributeError,KeyError,TypeError,subprocess.SubprocessError,zipfile.BadZipFile,yaml.YAMLError) as exc:
+    except (OSError,ValueError,AttributeError,KeyError,TypeError,subprocess.SubprocessError,zipfile.BadZipFile) as exc:
         sys.exit("HOLD "+str(exc))
