@@ -1,0 +1,4 @@
+/bdagrig
+/dist/
+*.test
+.env
