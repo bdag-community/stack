@@ -9,7 +9,7 @@
     "pool": {"repository": "bdag-community/pool", "checkout": "src/pool", "entry": "cmd/pool/main.go", "additional": ["cmd/poolworker/main.go", "cmd/pool-wallet-init/main.go", "cmd/pool-schema-init/main.go", "cmd/pool-payer/main.go", "cmd/dashboard-api/main.go"]},
     "dashboard": {"repository": "bdag-community/redis-dash", "checkout": "src/dashboard", "entry": "main.go"},
     "node-dashboard": {"repository": "bdag-community/node-dashboard", "checkout": "src/node-dashboard", "entry": "main.go"},
-    "installer": {"repository": null, "checkout": null, "entry": "cmd/bdagrig/main.go"}
+    "installer": {"repository": "bdag-community/stack", "checkout": null, "entry": "installer/bdagrig/cmd/bdagrig/main.go"}
   },
   "runtime": ["blockdag-node","nodeworker","mining-pool","poolworker","dashboard-api","dashboard","node-dashboard","pool-wallet-init","pool-payer","pool-schema-init"],
   "files": ["docker-compose.yml","dockerfile","node.conf.example",".env.example","version.txt","release-payload.env","release-provenance.json","checksums.txt","SOURCE.txt","release-source-subjects.json","THIRD_PARTY_NOTICES.md","dependency-inventory.json"],

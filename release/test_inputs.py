@@ -36,6 +36,20 @@ class SourceLock(TestCase):
         self.doc["components"]["installer"]["repository"] = None
         self.assertIn("installer", check.check_sources(self.policy,self.doc,fetch)[-1])
 
+    def test_installer_requires_its_recorded_module_and_revision(self):
+        installer=self.doc["components"]["installer"]
+        wanted="repos/bdag-community/stack/contents/installer/bdagrig/cmd/bdagrig/main.go?ref="+installer["commit"]
+        calls=[]
+        def fetch(url):
+            calls.append(url)
+            if "/contents/" in url:
+                return {"path":url.split("/contents/")[1].split("?")[0],"type":"file"}
+            return {"sha":url.split("/")[-1],"commit":{"tree":{"sha":"6"*40}}}
+        self.assertEqual(check.check_sources(self.policy,self.doc,fetch),[])
+        self.assertIn(wanted,calls)
+        installer["repository"]="bdag-community/other"
+        self.assertTrue(check.check_sources(self.policy,self.doc,fetch))
+
     def test_local_checkout(self):
         def git(*args):
             return subprocess.check_output(["git","-C",self.path,*args],text=True).strip()

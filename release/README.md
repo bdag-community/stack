@@ -63,14 +63,28 @@ python3 release/check.py init v3.4.5
 python3 release/check.py check v3.4.5 --github
 ```
 
-Init creates release/versions/v3.4.5.json once. Fill the missing values. The installer repository requires explicit review when the policy
-has no canonical mapping. A snapshot repository may lack the required commit
+Init creates release/versions/v3.4.5.json once. Fill the missing values. The installer is a separate versioned Go module at installer/bdagrig in
+Community Stack. Its source commit can precede the packaging commit. Verify the
+installer entry point against its own recorded commit, not the checkout default. A snapshot repository may lack the required commit
 or build entry point. Use exact commits and trees, the Go patch version and
 SHA-256 references to the access, scope, recovery and signer decisions.
 Keep private evidence in the restricted release record. Commit the reviewed
 manifest before cutting a tag. Record the resulting Stack commit separately
 to avoid a circular dependency. A changed policy or workflow invalidates the
 manifest. Recheck the affected steps on any change and preserve old receipts.
+
+## Component review and merge
+
+Use the component review heads for source comparison while reviews are open.
+For v0.2.0 these are [Core](https://github.com/bdag-community/blockdag-corechain/pull/3),
+[pool](https://github.com/bdag-community/pool/pull/2),
+[dashboard](https://github.com/bdag-community/redis-dash/pull/1),
+[node dashboard](https://github.com/bdag-community/node-dashboard/pull/1)
+and [installer](https://github.com/bdag-community/stack/pull/5).
+A private Core read requires the producer to have access. Users never need it.
+Check the actual merge commit and tree after review. If a merge changes source
+identity, update the lock and repeat affected checks before building.
+A matching file list or a clean PR check alone cannot establish approval.
 
 ## Build and qualify
 

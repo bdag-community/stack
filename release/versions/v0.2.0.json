@@ -2,18 +2,18 @@
   "schema": 1,
   "version": "v0.2.0",
   "tag": "stack-v0.2.0",
-  "policy_sha256": "ae18aef58faa663a8f6415dca9942efb4c69208871d8bb17da80859a9c85a8fe",
+  "policy_sha256": "65fb785e751fb094a66579bdaf836b9d232f728f149317d261491b4d1fb6d8ae",
   "go": "1.26.9",
   "components": {
     "core": {
       "repository": "bdag-community/blockdag-corechain",
-      "commit": "56dc1b1935730980e415117472757d86f7b63993",
-      "tree": "5bc002b316349535afb2ec38f578f424fcaa2f27"
+      "commit": "8ae24d4ff08a053d757d13ecfbe2c01814a28156",
+      "tree": "71769b76016dbd72d95fd573d3b486413950fa1a"
     },
     "pool": {
       "repository": "bdag-community/pool",
-      "commit": "38c76d770e1e4ed23e00d19db5a9226fcf2b9c11",
-      "tree": "6b5d458c9e9e4f5f1a4eb7548f2d3a688323e79b"
+      "commit": "fcb9a03f8e6685581a5a0a51dedc8d0fafae3e88",
+      "tree": "28721c8b70162af34a5a9ce2ccce9af1c03d58c2"
     },
     "dashboard": {
       "repository": "bdag-community/redis-dash",
@@ -22,13 +22,13 @@
     },
     "node-dashboard": {
       "repository": "bdag-community/node-dashboard",
-      "commit": "341a3363f0ba1c071e14086829c0f95a1fe707e3",
-      "tree": "c7b61b5af26cce184a396694fbceb7aea7121178"
+      "commit": "120b33e8351416d7dc642d27ed2016ab8aa0d9ed",
+      "tree": "d904fe04c711fe41860b65eb1ed933bacaeecb9c"
     },
     "installer": {
-      "repository": null,
-      "commit": "64c32a9a2fbbbf66111bb996a542d58cea59a1d5",
-      "tree": "8c6e3e26c0cdce24e63cd6d05dab075aa9c07ded"
+      "repository": "bdag-community/stack",
+      "commit": "55621e71394b36bbbfe18e20fac0dad68afbd8e5",
+      "tree": "ad8f611b11fa171ef66df591b94be3ee4edd3e7f"
     }
   },
   "workflows": {
