@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "stack": "bdag-community/stack",
+  "destination": "bdag-community/bdag-stack-releases",
+  "targets": ["linux-amd64", "linux-arm64"],
+  "workflows": ["dev-release.yml", "build.yml", "publish-release.yml"],
+  "components": {
+    "core": {"repository": null, "checkout": "src/blockdag-node", "entry": "cmd/bdag/bdag.go"},
+    "pool": {"repository": "bdag-community/pool", "checkout": "src/pool", "entry": "cmd/pool/main.go"},
+    "dashboard": {"repository": "bdag-community/redis-dash", "checkout": "src/dashboard", "entry": "go.mod"},
+    "node-dashboard": {"repository": "bdag-community/node-dashboard", "checkout": "src/node-dashboard", "entry": "go.mod"},
+    "installer": {"repository": null, "checkout": null, "entry": "cmd/bdagrig/main.go"}
+  },
+  "runtime": ["blockdag-node","nodeworker","mining-pool","poolworker","dashboard-api","dashboard","node-dashboard","pool-wallet-init","pool-payer","pool-schema-init"],
+  "files": ["docker-compose.yml","dockerfile","node.conf.example",".env.example","version.txt","release-payload.env","release-provenance.json","checksums.txt","SOURCE.txt","release-source-subjects.json","THIRD_PARTY_NOTICES.md","dependency-inventory.json"],
+  "stages": [
+    {"id":"access","when":"Before setting a date","owner":"Maintainer","required":["anonymous public source and install path without developer tooling","producer and ref","source read permissions","signing service and public trust reference","publishing permission at destination","previous signed baseline and rollback route"]},
+    {"id":"scope","when":"Before code freeze","owner":"Release lead","required":["approved changes and exclusions","networks, upgrade rules and timing constraints","supported hardware and deployment profiles","compatibility and retained protections"]},
+    {"id":"inputs","when":"Before the first build","owner":"Build owner","required":["reviewed version manifest","exact component commits and trees","workflow and toolchain match","remote resolution and build entry points","dependency locks and source exclusions"]},
+    {"id":"qualification","when":"Before signing","owner":"Component owners","required":["regression suite and expected failures","consensus and accounting invariants","upgrade boundary, reorg and reopen when applicable","peer discovery and backoff","current public peer identities","anonymous source and installer access on every supported architecture","bad asset refused before staging","full default service profile","source correspondence and notices","architecture and reproducible build comparison"]},
+    {"id":"sign","when":"After final inputs freeze","owner":"Authorized signer","required":["workflow commit, run, attempt and artifact IDs","release sequence and approved signing fingerprint","independent signature verification","SHA-256 for all assets, bootstrap, runtime and installer binaries"]},
+    {"id":"install","when":"On each exact signed target","owner":"Installer reviewer","required":["clean install with zero miners","existing-store upgrade","interruption and restart","rollback and re-upgrade","physical stores and active images","identity, operator settings, wallet and payout continuity"]},
+    {"id":"operation","when":"On those same installations","owner":"Node and pool reviewers","required":["native and EVM agreement against the approved network","normal mining and independently confirmed blocks","credit and journal continuity, disputed record isolation","dashboard and service recovery"]},
+    {"id":"decision","when":"Immediately before publication","owner":"Independent reviewers and release owner","required":["signed asset identity matches all receipts","operator readiness and distribution window","explicit decision and required approvals","publish access rechecked"]},
+    {"id":"publish","when":"Only after approval","owner":"Publisher","required":["approved tag and exact asset IDs","actual distribution time","no unqualified rebuild"]},
+    {"id":"readback","when":"Immediately after publication","owner":"Independent verifier","required":["anonymous downloads with no login match reviewed digests and signatures","install instructions point to the release","notification and rollback evidence","scheduled network follow-up if applicable"]}
+  ]
+}

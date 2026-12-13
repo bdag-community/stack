@@ -2,7 +2,7 @@
 
 This stack can be run in any environment where docker is installed. It includes
 an upgradable BDAG node, a mining pool with its database, the Redis-backed
-dashboard runtime from `BlockdagEngineering/redis-dash`, and a host-level
+dashboard runtime from `bdag-community/redis-dash`, and a host-level
 status sampler for health telemetry.
 
 On Ubuntu/Debian hosts, install the required Docker packages before running the
@@ -33,9 +33,12 @@ Status sampling runs as a host systemd unit (installed by
 
 ## Release package
 
+Anyone can download, build and install public releases without an account or approval.
+Maintainers and agents should follow the [release standard](release/README.md).
+
 The stack release repo publishes runtime payload zips only. The public
 `bdagrig` CLI is the installer/orchestrator and fetches these payloads from
-`BlockdagEngineering/bdag-stack-releases`.
+`bdag-community/bdag-stack-releases`.
 
 Stack GitHub Releases attach one runtime payload zip per Linux container
 architecture:
@@ -49,9 +52,9 @@ Each payload zip contains `bin/` (pre-built `blockdag-node`, `nodeworker`,
 `tools/`, `scripts/`, `ops/`, and the release metadata files
 `checksums.txt`, `release-payload.env`, and `version.txt`. Release images stage
 their binaries from `./bin`; release workflow source checkouts are limited to
-`BlockdagEngineering/blockdag-corechain`, `BlockdagEngineering/pool`,
-`BlockdagEngineering/redis-dash`, and `BlockdagEngineering/node-dashboard`
-from `main`. The pool stack uses `dashboard` from `redis-dash`; node-only
+`bdag-community/blockdag-corechain`, `bdag-community/pool`,
+`bdag-community/redis-dash`, and `bdag-community/node-dashboard`
+at the reviewed revisions. The pool stack uses `dashboard` from `redis-dash`; node-only
 deployments select `node-dashboard`. Legacy collector, dashboard2, CPU-miner,
 and GPU-miner source trees are not packaged or run.
 

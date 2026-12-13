@@ -1,0 +1,90 @@
+# Community release procedure
+
+Anyone may build, download, install and run the software. The public install command
+must work without an account, access token, allowlist or private service. Signatures
+let users check the official files locally. Publish the source and build instructions
+so anyone can choose an independent build.
+
+## Start every version here
+
+Use Python 3.11 or later with PyYAML. Maintainers need an authenticated GitHub CLI
+for the optional repository checks. Users never need that tool to install.
+Run these commands in the Stack checkout. Replace v3.4.5 with the intended version.
+
+```sh
+python3 release/check.py plan
+python3 release/check.py doctor --github
+python3 -m unittest discover -s release
+```
+
+The plan prints the ordered schedule, owner and expected evidence for each stage
+from [policy.json](policy.json). Start with access, including public access.
+Before announcing a date, prove the anonymous path on the previous public assets
+and exercise a disposable valid fixture through the proposed bootstrap on each CPU.
+Use a clean environment with no GitHub CLI, saved login, token or maintainer
+account. Confirm that a changed file stops before staging. Record the exact
+boundary reached. A staged fixture cannot establish a running installation.
+
+Doctor checks the workflow destinations, checkout refs, CPU matrix, toolchain,
+GitHub identity, write capabilities and workflow states. Resolve each HOLD with
+its owner before dispatch. Never switch on an old workflow just to remove a HOLD.
+Check signing readiness separately using the approved public fingerprint and a
+non-release test message. Confirm the producer can actually fetch the locked
+sources, including the installer. Decide the recovery route before scheduling.
+
+## Freeze the reviewed inputs
+
+```sh
+python3 release/check.py init v3.4.5
+python3 release/check.py check v3.4.5 --github
+```
+
+Init creates release/versions/v3.4.5.json once. Fill the missing values. The
+Core and installer repository fields require explicit review when the policy
+has no canonical mapping. A snapshot repository may lack the required commit
+or build entry point. Use exact commits and trees, the Go patch version and
+SHA-256 references to the access, scope, recovery and signer decisions.
+Keep private evidence in the restricted release record. Commit the reviewed
+manifest before cutting a tag. Record the resulting Stack commit separately
+to avoid a circular dependency. A changed policy or workflow invalidates the
+manifest. Recheck the affected steps on any change and preserve old receipts.
+
+## Build and qualify
+
+Keep a record per stage with the version, owner, UTC time, immutable input IDs,
+expected and observed result, status, evidence digest and next action. Same
+inputs and same failure means investigate that first failure before retrying.
+Missing evidence stays pending. Keep approved exceptions separate from passes.
+
+Compare the actual producer and workflow revisions, run and attempt, artifact IDs,
+release sequence, verification key and signed manifest against the reviewed
+record. Verify signatures independently. Supply an independently authenticated
+JSON mapping of platform names to the two approved runtime ZIP SHA-256 values.
+
+```sh
+python3 release/check.py files v3.4.5 --folder /path/to/assets --approved-digests /path/to/runtime.json
+```
+
+This tests ZIP identity, integrity, version, required files, runtime inventory and
+ELF architecture. Run the application tests and the planned installed canaries
+separately. Compare the running binaries, configuration, preserved data and
+network observations to the signed release. Recheck the remaining time before
+any scheduled rule change. Keep the final approval separate from build success.
+
+## Public readback
+
+```sh
+python3 release/anonymous.py v3.4.5 - > public-inventory.json
+# Populate every digest from the independently verified release record.
+python3 release/anonymous.py v3.4.5 public-inventory.json
+```
+
+Use curl without credentials. The inventory lists exact release tags and files
+for both architectures, including the separate CLI distribution. If the asset
+layout changes, review and test the contract before scheduling. Check the public
+signature against the approved fingerprint again. Test the published one-command
+install on clean supported hosts. Only then share the verified public links.
+A failure here stops the announcement and requires a recorded disposition.
+
+These tools never sign, publish, change permissions or grant release approval.
+The status of the checks covers only the properties each command inspects.
