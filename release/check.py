@@ -97,6 +97,39 @@ def check_manifest(policy, version, doc):
     return errors
 
 
+def publication_issues(policy, root=ROOT):
+    """Reject known incompatible stable routes before compilation. No network or credentials."""
+    folder = root / ".github/workflows"
+    publisher = (folder / "publish-release.yml").read_text(encoding="utf-8")
+    producer = (folder / "dev-release.yml").read_text(encoding="utf-8")
+    errors = []
+    # Source workflow and artifact queries legitimately use the Stack repository.
+    # Only the actual release and upload endpoints must address the asset repository.
+    active = [line.strip() for line in publisher.splitlines() if not line.lstrip().startswith("#")]
+    endpoints = [line for line in active if "repos/" in line and "/releases" in line]
+    destination = policy["destination"]
+    destinations = [line.split(":", 1)[1].strip().strip("'\"") for line in active
+                    if line.startswith("TARGET_RELEASE_REPO:")]
+    if destinations != [destination] or not endpoints or any(
+            "repos/${TARGET_RELEASE_REPO}/releases" not in line for line in endpoints):
+        errors.append("publisher release and upload endpoints must use " + destination)
+    if "RELEASE_CHANNEL: qualification" in active or "prerelease: true," in active:
+        errors.append("qualification prerelease cannot publish a stable version")
+    verifier = "scripts/release_publication_attestation.py"
+    if not (root / verifier).is_file() or not any(
+            line.startswith("python3 " + verifier + " verify-artifact ") for line in active):
+        errors.append("missing signed publication verifier or verify-artifact call")
+    if "SOURCE_WORKFLOW_PATH: .github/workflows/dev-release.yml" in active:
+        if not re.search(r"(?m)^\s*uses:\s*\./\.github/workflows/build\.yml\s*$", producer):
+            errors.append("publisher requires a called build workflow absent from dev-release")
+        if not re.search(r"(?m)^\s*name:\s*['\"]?release-publication-", producer):
+            errors.append("dev-release does not supply the expected signed publication artifact")
+    # The historical eight-file qualification batch omitted the public source ZIP.
+    if any(re.search(r"\.release_assets\s*\|\s*length\s*==\s*8\b", line) for line in active):
+        errors.append("eight-file qualification inventory cannot cover the public Stack source ZIP")
+    return errors
+
+
 def inspect_build(policy, workflow, manifest=None):
     errors = []
     env = workflow.get("env", {})
@@ -275,6 +308,8 @@ def main():
     if args.command!="doctor":
         manifest=read(version_path(args.version))
         errors.extend(check_manifest(policy,args.version,manifest))
+    if manifest and "-" not in args.version:
+        errors.extend(publication_issues(policy))
     if args.github:
         errors.extend(check_access(policy))
         if manifest:

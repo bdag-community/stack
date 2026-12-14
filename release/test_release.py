@@ -26,6 +26,45 @@ class ReleaseChecks(unittest.TestCase):
         self.addCleanup(self.out.cleanup)
         self.folder = Path(self.out.name)
 
+    def test_publication_route_is_separate_from_source_access(self):
+        root = self.folder
+        workflows = root / ".github/workflows"
+        workflows.mkdir(parents=True)
+        verifier = root / "scripts/release_publication_attestation.py"
+        verifier.parent.mkdir()
+        verifier.touch()
+        pub = workflows / "publish-release.yml"
+        dev = workflows / "dev-release.yml"
+        dev.write_text("uses: ./.github/workflows/build.yml\nname: release-publication-fixture\n")
+        good = (
+            "TARGET_RELEASE_REPO: " + self.policy["destination"] + "\n"
+            "SOURCE_WORKFLOW_PATH: .github/workflows/dev-release.yml\n"
+            "repos/${GITHUB_REPOSITORY}/actions/runs/123\n"
+            "repos/${TARGET_RELEASE_REPO}/releases\n"
+            "https://uploads.github.com/repos/${TARGET_RELEASE_REPO}/releases/123/assets\n"
+            "python3 scripts/release_publication_attestation.py verify-artifact --help\n"
+        )
+        pub.write_text(good)
+        self.assertEqual(check.publication_issues(self.policy, root), [])
+        for text, reason in (
+            (good.replace("bdag-stack-releases", "stack"), "endpoints"),
+            (good.replace("repos/${TARGET_RELEASE_REPO}", "repos/${GITHUB_REPOSITORY}", 1), "endpoints"),
+            (good.replace("uploads.github.com/repos/${TARGET_RELEASE_REPO}",
+                          "uploads.github.com/repos/${GITHUB_REPOSITORY}"), "endpoints"),
+            (good + "RELEASE_CHANNEL: qualification\n", "prerelease"),
+            (good + ".release_assets | length == 8 and\n", "source ZIP"),
+            (good.replace("verify-artifact", "other"), "verifier"),
+        ):
+            with self.subTest(reason=reason, text=text):
+                pub.write_text(text)
+                self.assertIn(reason, " ".join(check.publication_issues(self.policy, root)))
+        pub.write_text(good)
+        dev.write_text("name: standalone\n")
+        verifier.unlink()
+        errors = " ".join(check.publication_issues(self.policy, root))
+        for reason in ("verifier", "called build", "signed publication artifact"):
+            self.assertIn(reason, errors)
+
     def test_manifest(self):
         self.assertEqual(check.check_manifest(self.policy,self.v,self.doc), [])
         for key, value in [("version","v3.4.4"),("go","1.26.x"),("workflows",{}),

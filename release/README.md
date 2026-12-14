@@ -32,6 +32,17 @@ Check signing readiness separately using the approved public fingerprint and a
 non-release test message. Confirm the producer can actually fetch the locked
 sources, including the installer. Decide the recovery route before scheduling.
 
+For a stable version, run the version check before starting either build.
+The doctor command alone checks the build configuration. It cannot establish
+that the publisher accepts the producer's output. The version check also
+reports known routing and inventory mismatches in the publication workflow.
+Source runs and tags belong to Stack. Public releases and uploads belong to
+the distribution repository. A qualification prerelease and its eight files
+cannot serve as a stable release with the public source ZIP and separate CLI.
+Keep the legacy publisher disabled. Do not change an asset count or redirect
+an upload in isolation. Verify the actual signed producer, both release tags
+and complete public inventory together before publishing.
+
 ## Resolve drift before compiling
 
 The stable workflow uses stack-vX.Y.Z and the development workflow uses
