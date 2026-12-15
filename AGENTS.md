@@ -1,10 +1,30 @@
 # Pool Stack Agent Notes
 
+## First action for every agent
+
+Before building or announcing a date, read [the release procedure](release/README.md).
+Run `python3 release/check.py plan`, then `python3 release/check.py doctor --github`
+and `python3 release/check.py check VERSION --github` for the proposed version.
+Review both workflow routes, the current destination, exact Stack and workflow
+revisions, the version manifest, every component's remote commit, Git tree and
+entry points, the compiler, both architectures and the complete runtime inventory.
+Verify the signing and publication route before spending time on a build.
+
+Fix each discrepancy immediately at its source. Compare against the tested
+inputs. Never resolve a missing commit by selecting a branch tip or by copying
+an arbitrary new digest into the manifest. If a source needs promotion, use its
+approved repository and review process. Keep the affected build on hold until
+the missing source or approval is available. Rerun the failed check and any
+checks affected by the correction. Record the previous result, change, proof
+and owner of any external dependency. Add a regression test for every new
+class of mismatch before closing it. Read the latest PR head again before
+merging and never start a release from an older draft.
+
 ## Agent skills
 
 ### Issue tracker
 
-Issues and PRDs are tracked in GitHub Issues for `BlockdagEngineering/stack` using the `gh` CLI. See `docs/agents/issue-tracker.md`.
+Issues and PRDs are tracked in GitHub Issues for `bdag-community/stack` using the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
@@ -16,30 +36,30 @@ Multi-context repo with shared context in sibling `../codex-memory`; read that m
 
 ## Release Candidate Dashboard Source
 
-`BlockdagEngineering/stack` is now the authoritative stack repository for this
-line. `BlockdagEngineering/stack-redis` is retired as a runtime target; use it
+`bdag-community/stack` is now the authoritative stack repository for this
+line. `stack-redis` is retired as a runtime target; use it
 only as historical donor material when intentionally merging useful scripts,
 defaults, or docs into this repo. Do not instruct humans or agents to build the
 production stack from `stack-redis`.
 
 Release and source installs for this line build from:
 
-- `BlockdagEngineering/stack`
-- `BlockdagEngineering/blockdag-corechain`
-- `BlockdagEngineering/pool`
-- `BlockdagEngineering/redis-dash`
-- `BlockdagEngineering/node-dashboard` for the node-only dashboard binary
+- `bdag-community/stack`
+- `bdag-community/blockdag-corechain`
+- `bdag-community/pool`
+- `bdag-community/redis-dash`
+- `bdag-community/node-dashboard` for the node-only dashboard binary
 
 Do not add release workflow checkouts, compose services, build contexts,
 installers, or docs that depend on collector, dashboard2, old dashboard repos,
 CPU miner, or GPU miner.
 
 The dashboard repository for the redis dashboard release line is
-`BlockdagEngineering/redis-dash`. Release builds for this line must build from
+`bdag-community/redis-dash`. Release builds for this line must build from
 the checked-out `redis-dash` source context, not an older `dashboard2` checkout
 or a cached Docker image. During upgrades, verify the image provenance and the
 running dashboard layout before reporting the dashboard redeployed.
-Node-only installs use the separate `BlockdagEngineering/node-dashboard`
+Node-only installs use the separate `bdag-community/node-dashboard`
 source for the `node-dashboard` binary when the user selects the standalone
 node stack.
 
@@ -322,3 +342,35 @@ Old installations may still contain legacy address-bucket variable names. Treat
 them only as migration input and clear the bucket values. Do not add new LAN,
 VPN, or public sync options, and do not reintroduce LAN-first, VPN-second,
 public-last ordering.
+
+## Permissionless installation is a standing requirement
+
+Anyone may obtain the source, build, download, install and run this software.
+Do not ask whether users should need permission. Keep the public path free of
+registration, GitHub login, tokens, allowlists, membership, payment, per-user
+approval and contact with a signing service. Never require a private checkout
+or a maintainer account on the user's machine.
+
+Release signatures identify official builds. Verify public files locally with
+the same public data for everyone. Keep build-from-source instructions public.
+A user may choose a different build. No release key or website determines
+chain validity, peer eligibility or permission to run a node.
+
+For every release, test each supported target from a clean environment without
+GitHub CLI, tokens or saved credentials. Check that the documented public
+command obtains the correct files, verifies them and reaches normal installation.
+Check that an incorrect file is refused before changing an existing deployment.
+Record public download and installer results separately. Report a missing
+anonymous path as a release defect and fix it without adding user approval.
+
+
+## Release procedure
+
+Read [the release standard](release/README.md) and run the plan and preflight
+before setting a date. Use bdag-community/stack and publish only to
+bdag-community/bdag-stack-releases. Treat references to earlier organizations
+as historical. Hold if any build step still uses one. Follow the reviewed
+component pins in the version manifest. Preserve the Redis dashboard and
+standalone node dashboard profiles. Check running image and file identities
+after upgrades. Keep collectors, obsolete dashboards and standalone miners
+out of the stack.

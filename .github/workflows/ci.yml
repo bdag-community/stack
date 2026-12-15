@@ -20,3 +20,7 @@ jobs:
           persist-credentials: false
       - run: python3 scripts/validate-stack-defaults.py
       - run: python3 -m unittest discover -s scripts -p release_readiness_check_test.py
+      - name: Check the release source contract
+        run: |
+          /usr/bin/python3 -B release/check.py doctor
+          /usr/bin/python3 -B -m unittest discover -s release

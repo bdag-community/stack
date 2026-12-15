@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "version": "v0.2.0",
+  "tag": "stack-v0.2.0",
+  "policy_sha256": "65fb785e751fb094a66579bdaf836b9d232f728f149317d261491b4d1fb6d8ae",
+  "go": "1.26.9",
+  "components": {
+    "core": {
+      "repository": "bdag-community/blockdag-corechain",
+      "commit": "8ae24d4ff08a053d757d13ecfbe2c01814a28156",
+      "tree": "71769b76016dbd72d95fd573d3b486413950fa1a"
+    },
+    "pool": {
+      "repository": "bdag-community/pool",
+      "commit": "fcb9a03f8e6685581a5a0a51dedc8d0fafae3e88",
+      "tree": "28721c8b70162af34a5a9ce2ccce9af1c03d58c2"
+    },
+    "dashboard": {
+      "repository": "bdag-community/redis-dash",
+      "commit": "584264b21c1e5cc6a4aa7bbe1abe469f6123a545",
+      "tree": "5a1d758707e7e62d6cddb340b7e3ccc0ba11c28f"
+    },
+    "node-dashboard": {
+      "repository": "bdag-community/node-dashboard",
+      "commit": "120b33e8351416d7dc642d27ed2016ab8aa0d9ed",
+      "tree": "d904fe04c711fe41860b65eb1ed933bacaeecb9c"
+    },
+    "installer": {
+      "repository": "bdag-community/stack",
+      "commit": "55621e71394b36bbbfe18e20fac0dad68afbd8e5",
+      "tree": "ad8f611b11fa171ef66df591b94be3ee4edd3e7f"
+    }
+  },
+  "workflows": {
+    "dev-release.yml": "277cbdfaf0c4d0d2f3aeed33bcea168933689aaed0620ca528a0f3a6aa396823",
+    "build.yml": "01a9e74ab02bcf21004a4c8d95381d371dca6719defe1a7f646cf008756eec33",
+    "publish-release.yml": "7e24571c645ffd2a6359417bc44a4d30126fc0aa65f2e282b45df484ac908258"
+  },
+  "targets": [
+    "linux-amd64",
+    "linux-arm64"
+  ],
+  "destination": "bdag-community/bdag-stack-releases",
+  "evidence": {
+    "access": null,
+    "scope": null,
+    "rollback": null,
+    "signer": null
+  }
+}
