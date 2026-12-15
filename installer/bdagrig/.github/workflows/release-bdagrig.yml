@@ -1,0 +1,308 @@
+name: Release bdagrig CLI
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "bdagrig-v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bdagrig-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TARGET_RELEASE_REPO: bdag-community/bdag-stack-releases
+  PACKAGE_NAME: bdagrig
+  GO_VERSION: "1.26.9"
+  GOTOOLCHAIN: local
+
+jobs:
+  validate-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      public_tag: ${{ steps.meta.outputs.public_tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout source tag
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate tag is reachable from main
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_TAG="${GITHUB_REF_NAME}"
+          if [[ "${SOURCE_TAG}" == bdagrig-v* ]]; then
+            VERSION="${SOURCE_TAG#bdagrig-}"
+            PUBLIC_TAG="${SOURCE_TAG}"
+          elif [[ "${SOURCE_TAG}" == v* ]]; then
+            VERSION="${SOURCE_TAG}"
+            PUBLIC_TAG="bdagrig-${SOURCE_TAG}"
+          else
+            echo "::error::Tag must match v* or bdagrig-v*."
+            exit 1
+          fi
+
+          if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag version must look like v1.2.3 or v1.2.3-rc.1."
+            exit 1
+          fi
+
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          TAG_COMMIT="$(git rev-list -n 1 "${SOURCE_TAG}")"
+          if ! git merge-base --is-ancestor "${TAG_COMMIT}" origin/main; then
+            echo "::error::Tag ${SOURCE_TAG} must point at a commit reachable from origin/main."
+            exit 1
+          fi
+
+          PRERELEASE=false
+          if [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE=true
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "public_tag=${PUBLIC_TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+  test:
+    runs-on: ubuntu-latest
+    needs: validate-tag
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Test
+        run: go test ./...
+
+  build:
+    runs-on: ubuntu-latest
+    needs:
+      - validate-tag
+      - test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-amd64
+            goos: linux
+            goarch: amd64
+          - target: linux-arm64
+            goos: linux
+            goarch: arm64
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Build package
+        id: package
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate-tag.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          ROOT="${PACKAGE_NAME}-${VERSION}-${TARGET}"
+          OUT="${ROOT}.tar.gz"
+
+          test "$(go env GOVERSION)" = "go${GO_VERSION}"
+          test ! -e "${ROOT}" && test ! -e "${OUT}" && test ! -e "${OUT}.sha256" || exit 1
+          mkdir "${ROOT}"
+          env CGO_ENABLED=0 go build -mod=readonly -buildvcs=true -trimpath -ldflags="-s -w" -o "${ROOT}/bdagrig" ./cmd/bdagrig
+          python3 -IB scripts/check-release-notices.py "${ROOT}/bdagrig" "${GOARCH}" "${GITHUB_SHA}"
+          cp README.md THIRD_PARTY_NOTICES.md "${ROOT}/"
+          cp -R LICENSES "${ROOT}/"
+          printf '%s\n' "${VERSION}" > "${ROOT}/version.txt"
+          chmod 755 "${ROOT}/bdagrig"
+          chmod 644 "${ROOT}"/*.md "${ROOT}/version.txt" "${ROOT}"/LICENSES/*/*
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u+rwX,go+rX,go-w -cf - "${ROOT}" | gzip -n > "${OUT}"
+          sha256sum "${OUT}" > "${OUT}.sha256"
+
+          echo "archive=${OUT}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${OUT}.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bdagrig-${{ matrix.target }}
+          path: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.sha256 }}
+          if-no-files-found: error
+
+  publish:
+    if: ${{ false }}  # Private qualification has no publication authority.
+    runs-on: ubuntu-latest
+    needs:
+      - validate-tag
+      - build
+    env:
+      GH_TOKEN: ${{ secrets.BDAG_STACK_RELEASES_TOKEN || secrets.PRIVATE_REPO_TOKEN || secrets.PAT }}
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Prepare release assets
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate-tag.outputs.version }}
+          PUBLIC_TAG: ${{ needs.validate-tag.outputs.public_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::error::Set BDAG_STACK_RELEASES_TOKEN, PRIVATE_REPO_TOKEN, or PAT to a token with Contents: Read and write on ${TARGET_RELEASE_REPO}."
+            exit 1
+          fi
+
+          cat > release-assets/install-bdagrig.sh <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          REPO="${TARGET_RELEASE_REPO}"
+          VERSION="${VERSION}"
+          TAG="${PUBLIC_TAG}"
+          INSTALL_DIR="\${INSTALL_DIR:-/usr/local/bin}"
+
+          os="\$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="\$(uname -m)"
+          case "\${os}" in
+            linux) ;;
+            *) echo "unsupported OS: \${os}" >&2; exit 1 ;;
+          esac
+          case "\${arch}" in
+            x86_64|amd64) target="linux-amd64" ;;
+            aarch64|arm64) target="linux-arm64" ;;
+            *) echo "unsupported architecture: \${arch}" >&2; exit 1 ;;
+          esac
+
+          asset="bdagrig-\${VERSION}-\${target}.tar.gz"
+          url="https://github.com/\${REPO}/releases/download/\${TAG}/\${asset}"
+          tmp="\$(mktemp -d)"
+          cleanup() { rm -rf "\${tmp}"; }
+          trap cleanup EXIT
+
+          curl -fsSLo "\${tmp}/\${asset}" "\${url}"
+          curl -fsSLo "\${tmp}/\${asset}.sha256" "\${url}.sha256"
+          (cd "\${tmp}" && sha256sum -c "\${asset}.sha256")
+          tar -xzf "\${tmp}/\${asset}" -C "\${tmp}"
+
+          if [[ -w "\${INSTALL_DIR}" ]]; then
+            install -m 0755 "\${tmp}/bdagrig-\${VERSION}-\${target}/bdagrig" "\${INSTALL_DIR}/bdagrig"
+          elif command -v sudo >/dev/null 2>&1; then
+            sudo install -m 0755 "\${tmp}/bdagrig-\${VERSION}-\${target}/bdagrig" "\${INSTALL_DIR}/bdagrig"
+          else
+            echo "install directory \${INSTALL_DIR} is not writable and sudo is not available" >&2
+            exit 1
+          fi
+
+          # bdagrig defaults BDAGRIG_HOME to /opt/bdagrig - a system path
+          # that needs root to create, so hand it to the installing user
+          # here rather than making every later bdagrig command need sudo.
+          owner="\$(id -un):\$(id -gn)"
+          if [[ -d /opt/bdagrig && -w /opt/bdagrig ]]; then
+            : # already ours, nothing to do
+          elif command -v sudo >/dev/null 2>&1; then
+            sudo mkdir -p /opt/bdagrig
+            sudo chown -R "\${owner}" /opt/bdagrig
+          else
+            echo "warning: /opt/bdagrig is not writable and sudo is not available; set BDAGRIG_HOME to a directory you own instead" >&2
+          fi
+          EOF
+          chmod +x release-assets/install-bdagrig.sh
+
+          (
+            cd release-assets
+            sha256sum bdagrig-*.tar.gz > checksums.txt
+          )
+
+          cat > release-assets/release-notes.md <<EOF
+          bdagrig ${VERSION}
+
+          Install on Linux:
+
+          \`\`\`bash
+          curl -fsSLo install-bdagrig.sh https://github.com/${TARGET_RELEASE_REPO}/releases/download/${PUBLIC_TAG}/install-bdagrig.sh
+          chmod +x install-bdagrig.sh
+          ./install-bdagrig.sh
+          \`\`\`
+
+          This release is published from the private bdagrig source repository. The CLI fetches stack payloads from ${TARGET_RELEASE_REPO}.
+          EOF
+
+      - name: Ensure target release repo has a main branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${TARGET_RELEASE_REPO}.git"
+          if git ls-remote --exit-code --heads "${remote}" main >/dev/null 2>&1; then
+            exit 0
+          fi
+
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "${workdir}"' EXIT
+          git init -b main "${workdir}"
+          cd "${workdir}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cat > README.md <<EOF
+          # bdag-releases
+
+          Public release distribution for BlockDAG stack payloads and the bdagrig CLI.
+          EOF
+          git add README.md
+          git commit -m "Initialize release repository"
+          git remote add origin "${remote}"
+          git push origin main
+
+      - name: Create public GitHub release
+        shell: bash
+        env:
+          PUBLIC_TAG: ${{ needs.validate-tag.outputs.public_tag }}
+          VERSION: ${{ needs.validate-tag.outputs.version }}
+          PRERELEASE: ${{ needs.validate-tag.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "${PUBLIC_TAG}" --repo "${TARGET_RELEASE_REPO}" >/dev/null 2>&1; then
+            echo "::error::Release ${PUBLIC_TAG} already exists in ${TARGET_RELEASE_REPO}."
+            exit 1
+          fi
+
+          args=(
+            release create "${PUBLIC_TAG}"
+            --repo "${TARGET_RELEASE_REPO}"
+            --title "bdagrig ${VERSION}"
+            --notes-file release-assets/release-notes.md
+          )
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          args+=(
+            release-assets/bdagrig-*.tar.gz
+            release-assets/bdagrig-*.tar.gz.sha256
+            release-assets/checksums.txt
+            release-assets/install-bdagrig.sh
+          )
+
+          gh "${args[@]}"
