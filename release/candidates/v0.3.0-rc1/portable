@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "$0")"
+cpu=amd64
+ver=stack-v0.3.0-rc1
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+case "${1:-help}" in
+ help|-h|--help) printf '%s\n' "BlockDAG v0.3.0 RC1 Linux $cpu · unsigned release candidate" './portable up       Install, upgrade or resume a managed deployment' './portable verify   Verify the extracted files' './portable stage [--node|--pool] [--liveseal /absolute/directory [--every 15m]]' '                    Stage without activating. Fresh install options also work with up.' './portable status   Show the active deployment' './portable down     Stop services, retaining data' 'Read RELEASE-NOTES.md before connecting to Mainnet.';exit 0;;
+ verify|stage|up|status|down) ;;
+ *) fail 'Run ./portable help';;
+esac
+action=$1
+shift
+profile= seal= every=
+while (( $# ));do
+ [[ $action == stage || $action == up ]] || fail 'Installation options require stage or up.'
+ case "$1" in
+  --node|--pool) [[ -z $profile ]] || fail 'Choose one profile.'; profile=${1#--};shift;;
+  --liveseal) [[ -z $seal && -n ${2:-} ]] || fail 'Choose one backup directory.';seal=$2;shift 2;;
+  --every) [[ -z $every && -n ${2:-} ]] || fail 'Choose one interval.';every=$2;shift 2;;
+  *) fail 'Unknown installation option. Run ./portable help.';;
+ esac
+done
+[[ -z $every || -n $seal ]] || fail 'Use --every with --liveseal.'
+set -- "$action"
+case "$1" in
+ status|down) sha256sum --strict --quiet -c cli.sha256;;
+ *) [[ -z "$(find . -type l -print -quit)" ]] || fail 'Unexpected link in the archive.'
+ sha256sum --strict --quiet -c SHA256SUMS || fail 'Package verification failed.'
+ [[ -x bdagrig && -r runtime/bin/blockdag-node && -x runtime/bin/blockdag-node ]] || fail 'Restore the original executable permissions.'
+ while IFS= read -r -d '' asset;do grep -Fqx -- "$(sha256sum -- "$asset")" SHA256SUMS || fail "Unlisted runtime file: $asset";done < <(find runtime -type f -print0)
+ echo "Verified portable $cpu files." 
+ if [[ $1 == verify ]];then exit;fi;;
+esac
+case "$(uname -s)-$(uname -m)" in
+ Linux-x86_64) machine=amd64;;
+ Linux-aarch64|Linux-arm64) machine=arm64;;
+ *) fail 'Requires 64-bit Linux on AMD64 or ARM64.';;
+esac
+[[ $cpu == "$machine" ]] || fail "Use the Linux $machine archive."
+default="${HOME:-}/.local/share/bdagrig"
+legacy="${HOME:-}/.local/share/bdag-community/$ver"
+legacy_rc3="${HOME:-}/.local/share/bdag-community/stack-v0.2.0-portable-rc3"
+present() { [[ -e $1 || -L $1 ]]; }
+home=${BDAGRIG_HOME:-}
+as_owner=()
+if [[ $(id -u) == 0 && ${SUDO_UID:-} =~ ^[1-9][0-9]*$ && ${SUDO_GID:-} =~ ^[0-9]+$ ]];then
+ as_owner=(/usr/bin/setpriv --reuid "$SUDO_UID" --regid "$SUDO_GID" --clear-groups --)
+fi
+if [[ -z $home ]];then
+ [[ -n ${HOME:-} ]] || fail 'Set BDAGRIG_HOME or HOME to select the installation.'
+ candidates=("$default" /opt/bdagrig "$HOME/.local/share/bdag-community/stack-v0.2.0-portable-rc2" "$HOME/.local/share/bdag-community/stack-v0.2.0-portable-rc1" "$legacy_rc3" "$legacy")
+ if (( ${#as_owner[@]} ));then
+   # sudo can set HOME to /root. An unprivileged pool cannot reach it.
+   owner_home=$(getent passwd "$SUDO_UID" | cut -d: -f6)
+   [[ $owner_home == /* && $owner_home != / && -d $owner_home ]] || fail 'Set BDAGRIG_HOME to a directory accessible to the service owner.'
+   base="$owner_home/.local/share/bdag-community"
+   legacy="$base/$ver"
+   candidates+=("$owner_home/.local/share/bdagrig" "$base/stack-v0.2.0-portable-rc"{1,2,3} "$legacy")
+ fi
+ for dir in "${candidates[@]}"; do
+   if present "$dir";then
+     [[ -z $home || "$home" -ef "$dir" ]] || fail 'Multiple installations found. Select the intended one with BDAGRIG_HOME.'
+     home=$dir
+   fi
+ done
+ home=${home:-$legacy}
+fi
+[[ "$home" =~ ^/[a-zA-Z0-9_./-]+$ && $home != / ]] || fail 'Use an absolute bdagrig home without spaces or shell substitutions.'
+[[ $(realpath -m -- "$home") == "$home" && $home != / ]] || fail 'Use a canonical installation directory without symlinks or dot segments.' 
+export BDAGRIG_HOME="$home"
+slot="$home/releases/$ver"
+cfg="$home/config.env"
+current="$home/current"
+if [[ $1 == up || $1 == down || $1 == status ]];then
+ [[ -z ${DOCKER_HOST:-} && -z ${DOCKER_CONTEXT:-} ]] || fail 'Use a local Docker engine.'
+ command -v docker >/dev/null || fail 'Docker Engine and Compose v2 are required.'
+ docker compose version >/dev/null
+ endpoint=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}')}
+ [[ "$endpoint" == unix:///* ]] || fail 'Select a local Docker socket for local bind mounts.'
+ docker info >/dev/null
+ for var in COMPOSE_ENV_FILES COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_PROFILES NODE_DATA_DIR BDAG_STACK_HOST_ROOT POOL_WALLET_DIR POOL_REWARD_RUNTIME_DIR PG_URL POSTGRES_PASSWORD NODE_RPC_URL NODE_RPC_USER NODE_RPC_PASS MINING_POOL_ADDRESS POOL_COINBASE_ADDRESS \
+ BDAG_NETWORK NODE_ARGS_APPEND BDAG_NODE_MINING_ARGS BDAG_LIVESEAL_HOST_DIR BDAG_LIVESEAL_REPOSITORY_ID BDAG_LIVESEAL_DESTINATION POOL_RUNTIME_ADMIN_ENABLED POOL_PAYER_REPLICAS POOL_WALLET_PUBLIC_REQUIRED;do
+  [[ -z ${!var:-} ]] || fail "$var overrides saved settings. Use a clean shell."
+ done
+fi
+if [[ $1 == status || $1 == down ]]; then
+ [[ -L $current && -d $current && ! -L $home/releases ]] || fail 'No active bdagrig release.'
+ if [[ $1 == status ]];then exec ./bdagrig status;fi
+ [[ ! -L $slot && $current -ef $slot && ! -L $slot/docker-compose.yml && ! -L $slot/.env ]] || fail 'Unexpected active release. Use its service manager to stop it.'
+ exec 9<"$home"
+ flock -n 9 || fail 'Another portable operation is active.'
+ sha256sum --strict --quiet -c shutdown.sha256 || fail 'Restore the original Compose file.'
+ cmp -s runtime/docker-compose.yml "$slot/docker-compose.yml" || fail 'Active Compose file differs. Check the deployment before stopping.'
+ owner=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' node)
+ [[ -d $owner && $owner -ef $slot ]] || fail 'Active node belongs to another deployment.'
+ named=$(cd "$slot" && docker compose -f "$slot/docker-compose.yml" --profile '*' ps --all -q node)
+ [[ -n $named && $(docker inspect --format '{{.Id}}' node) == "$named" ]] || fail 'Selected project does not own the node.'
+ ./bdagrig down
+ remaining=$(cd "$slot" && docker compose -f "$slot/docker-compose.yml" --profile '*' ps --status running -q)
+ [[ -z $remaining ]] || fail 'Compose still reports running services.'
+ echo 'Stopped the active stack. Data retained.'
+ exit 0
+fi
+# Read individual layout fields only. Never execute user configuration.
+field() {
+ awk -v k="$2" 'index($0,"=") {a=substr($0,1,index($0,"=")-1);gsub(/^[ \t]+|[ \t]+$/,"",a); if(a==k){n++;v=substr($0,index($0,"=")+1);gsub(/^[ \t]+|[ \t\r]+$/,"",v);gsub(/^"|"$/,"",v)}} END{if(n>1)exit 1;print v}' "$1"
+}
+if ! present "$home";then
+ parent=$(dirname -- "$home")
+ if [[ ! -d $parent ]];then "${as_owner[@]}" /usr/bin/mkdir -p -- "$parent";fi
+ mkdir -m 0700 -- "$home" || fail 'The installation directory appeared during setup.'
+ if [[ $(id -u) == 0 && ${SUDO_UID:-} =~ ^[0-9]+$ && ${SUDO_GID:-} =~ ^[0-9]+$ ]];then
+   chown -h -- "$SUDO_UID:$SUDO_GID" "$home"
+ fi
+fi
+exec 9<"$home"
+flock -n 9 || fail 'Another portable operation is active.'
+[[ ! -L "$home/releases" ]] || fail 'Ambiguous releases directory.'
+old=""
+if present "$current";then
+ [[ -L $current && -d $current && -f $cfg && ! -L $cfg ]] || fail 'Incomplete installation. Preserved existing files.'
+ active=$(realpath -e -- "$current")
+ old=$(field "$cfg" BDAGRIG_VERSION)
+ [[ $old =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ && $active == "$home/releases/$old" ]] || fail 'Configured and active releases disagree. No switch attempted.'
+ [[ -f $active/.env && -s $active/node.conf && -f $active/docker-compose.yml ]] || fail 'Active service settings are incomplete.'
+ dataset=$(field "$cfg" BDAGRIG_DATASET)
+ kind=$(field "$cfg" BDAGRIG_DEPLOY_KIND)
+ [[ $dataset =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ && ( $kind == pool || $kind == node || -z $kind ) ]] || fail 'Incomplete dataset or profile.'
+ store=$(field "$active/.env" NODE_DATA_DIR)
+ store=${store:-node-data}
+ [[ $store == /* ]] || store="$active/$store"
+ [[ -d $store ]] || fail 'Existing data directory unavailable. No empty store will be created.'
+ if [[ $dataset != genesis ]];then
+   [[ "$store" -ef "$home/datasets/$dataset" ]] || fail 'Selected dataset differs from the active data directory.'
+ fi
+ if [[ $old == "$ver" ]];then echo "Resuming $old";else echo "Preparing $old → $ver using the current $dataset store."; fi
+elif present "$cfg" || present "$home/releases";then
+ [[ -f "$home/.portable-id" && ! -L $cfg && -f $cfg && $(cat "$home/.portable-id") == "$ver-$cpu" && $(field "$cfg" BDAGRIG_VERSION) == "$ver" && -d $slot ]] || fail 'Incomplete installation or missing current link. Existing settings preserved.'
+elif [[ -n $(find "$home" -mindepth 1 -print -quit) ]];then
+ fail 'Unrecognized existing directory. No files replaced.'
+fi
+if [[ $1 == up ]]; then
+ for settings in "$cfg" "$slot/.env" "${active:-$slot}/.env";do
+   if present "$settings";then
+     [[ -f $settings && ! -L $settings ]] || fail 'Unexpected settings link.'
+     net=$(field "$settings" BDAG_NETWORK)
+     [[ -z $net || $net == mainnet ]] || fail 'This package requires Mainnet.'
+   fi
+ done
+ names=$(docker ps -a --format '{{.Names}}')
+ if [[ -z $old ]];then
+   if grep -Eq '^(node|pool|postgres|miner-route|dashboard|minerops)$' <<< "$names"; then fail 'A stack already exists outside this installation. No second stack started.';fi
+   volumes=""
+   for prior in stack-v020-portable-rc1 stack-v020-portable-rc2 stack-v020-portable-rc3 stack-v030-rc1;do
+     volumes+=$(docker volume ls --filter "label=com.docker.compose.project=$prior" -q)
+   done
+   [[ -z $volumes ]] || fail 'An existing project volume was found. No second stack started.'
+ else
+   project=$(field "$active/.env" COMPOSE_PROJECT_NAME)
+   if [[ -z $project ]];then project=$(printf '%s' "${old,,}" | tr -cd 'a-z0-9_-');fi
+   owner() { docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$1"; }
+   mount() { docker inspect --format "{{range .Mounts}}{{if eq .Destination \"$2\"}}{{.$3}}{{end}}{{end}}" "$1"; }
+   [[ $(owner node) == "$project" && "$(mount node /var/lib/bdagStack/node Source)" -ef "$store" ]] || fail 'Active node project or data mount differs. No switch attempted.'
+   [[ $(mount node /var/lib/bdagStack/nodeworker Name) == "${project}_nodeworker-data" ]] || fail 'Cannot confirm the existing nodeworker volume.'
+   if [[ $kind != node ]];then
+     [[ $(owner postgres) == "$project" && $(mount postgres /var/lib/postgresql/data Name) == "${project}_postgres-data" ]] || fail 'Cannot confirm the existing pool database.'
+   elif grep -Eq '^(postgres|pool)$' <<<"$names";then fail 'Node-only settings conflict with an existing pool.';fi
+ fi
+fi
+apply_runtime_modes() {
+ local target=$1 action=$2 kind mode rel extra path
+ while IFS=' ' read -r kind mode rel extra; do
+   [[ -z $extra && $mode =~ ^[0-7]{3}$ && $rel =~ ^[-A-Za-z0-9_./+]+$ && $rel != /* ]] || fail 'Invalid packaged mode manifest.'
+   case "/$rel/" in */../*|*/./*|*//*) fail 'Invalid packaged mode path.';; esac
+   path="$target/$rel"
+   case "$kind" in
+     F) [[ -f $path && ! -L $path ]] || fail "Staged file is missing or unsafe: runtime/$rel.";;
+     D) [[ -d $path && ! -L $path ]] || fail "Staged directory is missing or unsafe: runtime/$rel.";;
+     *) fail 'Invalid packaged mode manifest type.';;
+   esac
+   if [[ $action == normalize ]]; then
+     chmod -- "$mode" "$path"
+   elif [[ $(stat -c '%a' -- "$path") != "$mode" ]]; then
+     fail "Staged $([[ $kind == F ]] && echo file || echo directory) permissions differ: runtime/$rel. No files changed."
+   fi
+ done < runtime/modes.txt
+}
+if [[ -n "$seal$profile" ]] && present "$cfg";then fail 'Fresh installation options require a new home. Existing settings retained.';fi
+if [[ -n $seal ]];then
+ every=${every:-15m}
+ [[ $every =~ ^[1-9][0-9]{0,5}[mh]$ ]] || fail 'Use a positive interval in minutes or hours.'
+ [[ $seal =~ ^/[a-zA-Z0-9_./-]+$ && $seal != / && -d $seal && -w $seal && -x $seal && -r $seal && "$(realpath -e -- "$seal")" == "$seal" ]] || fail 'Use an existing writable canonical backup directory.'
+ [[ $seal/ != "$home/"* && $home/ != "$seal/"* ]] || fail 'Keep the backup outside the installation.'
+ marker="$seal/.liveseal-repository-id"
+ if ! present "$marker";then
+  [[ -z $(find "$seal" -mindepth 1 -print -quit) ]] || fail 'The backup folder contains unrelated files.'
+  id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+  [[ $id =~ ^[a-f0-9]{32}$ ]] || fail 'Could not create a backup identity.'
+  (set -o noclobber;printf %s "$id" >"$marker") || fail 'Backup identity changed.'
+  if [[ $(id -u) == 0 && ${SUDO_UID:-} =~ ^[0-9]+$ && ${SUDO_GID:-} =~ ^[0-9]+$ ]];then chown "$SUDO_UID:$SUDO_GID" "$marker";fi
+ fi
+ [[ -f $marker && ! -L $marker && $(stat -c %s -- "$marker") == 32 ]] || fail 'Invalid backup identity.'
+ id=$(cat -- "$marker")
+ [[ $id =~ ^[a-f0-9]{32}$ ]] || fail 'Invalid backup identity.'
+fi
+if ! present "$slot"; then
+ need=$(du -s -B1 --apparent-size runtime | cut -f1)
+ avail=$(df -B1 --output=avail "$home" | tail -1)
+ ((avail>=need)) || fail 'Insufficient space for the release files.' 
+ [[ $old != "$ver" ]] || fail 'Missing active release directory.'
+ mkdir -p "$home/releases"
+ tmp=$(mktemp -d "$home/releases/.staging.XXXXXXXX")
+ cp -R --preserve=mode -- runtime/. "$tmp/"
+ # Verify exact bytes in the private scratch tree before changing modes.
+ while IFS= read -r -d '' src; do
+   staged="$tmp/${src#runtime/}"
+   [[ -f $staged && ! -L $staged ]] && cmp -s "$src" "$staged" || fail "Copied file differs: $src"
+ done < <(find runtime -type f -print0 | sort -z)
+ apply_runtime_modes "$tmp" normalize
+ chmod 0700 -- "$tmp"
+ (cd "$tmp"; sha256sum --strict --quiet -c checksums.txt)
+ mv -Tn -- "$tmp" "$slot"
+ [[ ! -e $tmp ]] || fail 'Concurrent stage detected.'
+fi
+[[ -d $slot && ! -L $slot ]] || fail 'Ambiguous target release.'
+while IFS= read -r -d '' src;do
+ dest="$slot/${src#runtime/}"
+ [[ -f $dest && ! -L $dest ]] && cmp -s "$src" "$dest" || fail "Staged file differs: $src"
+done < <(find runtime -type f -print0)
+apply_runtime_modes "$slot" verify
+if [[ -z $old && ! -e $cfg ]];then
+ fresh=$(mktemp "$home/.install.XXXXXXXX")
+ {
+ printf 'BDAGRIG_VERSION=%s\nBDAGRIG_DATASET=genesis\nBDAGRIG_DEPLOY_KIND=%s\nBDAG_ENABLE_NODE_MINING=auto\n' "$ver" "${profile:-pool}"
+ if [[ -n $seal ]];then
+  printf 'BDAG_LIVESEAL_HOST_DIR=%s\nBDAG_LIVESEAL_EVERY=%s\nBDAG_LIVESEAL_REPOSITORY_ID=%s\n' "$seal" "$every" "$id"
+ fi
+ } > "$fresh"
+ mv -T -- "$fresh" "$cfg" 
+ printf '%s\n' "$ver-$cpu" > "$home/.portable-id"
+fi
+if [[ $1 == stage ]];then echo "Staged at $slot. Services unchanged.";exit;fi
+if [[ -z $old || $old == "$ver" ]];then exec ./bdagrig up;fi
+# Switch only the version selector. Preserve all other settings and previous releases.
+backup=$(mktemp "$home/.pre-upgrade.XXXXXXXX")
+cp -- "$cfg" "$backup"
+next=$(mktemp "$home/.next.XXXXXXXX")
+sed -E "s/^[[:blank:]]*BDAGRIG_VERSION[[:blank:]]*=.*/BDAGRIG_VERSION=$ver/" "$backup" > "$next"
+[[ $(field "$next" BDAGRIG_VERSION) == "$ver" && "$current" -ef "$active" ]] && cmp -s "$cfg" "$backup" || fail 'Settings changed during staging.'
+restore() {
+ if [[ "$current" -ef "$active" ]] && cmp -s "$cfg" "$next";then
+    mv -T -- "$backup" "$cfg"
+ fi
+ echo 'Upgrade interrupted. Check service state and mounts before retrying. No service rollback was assumed.' >&2
+}
+trap restore EXIT
+ln -- "$next" "$next.swap"
+mv -T -- "$next.swap" "$cfg"
+./bdagrig up
+[[ "$current" -ef "$slot" ]] || fail 'Activation link differs.'
+trap - EXIT
+unlink "$next"
+echo "Compose accepted the new release. Check ./portable status. Previous settings retained in $backup"
+
