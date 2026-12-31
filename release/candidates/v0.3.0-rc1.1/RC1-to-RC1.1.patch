@@ -1,0 +1,1850 @@
+diff --git a/BUILD.md b/BUILD.md
+--- a/BUILD.md
++++ b/BUILD.md
+@@ -19,6 +19,7 @@
+ 
+ ```sh
+ export GOPROXY="file://$PWD/go-module-proxy" GOTOOLCHAIN=local GOWORK=off
++(cd node && bash scripts/ci/check-stationary-mining.sh)
+ (cd node && bash scripts/ci/check-mainnet-peer-sync.sh)
+ (cd node && bash scripts/ci/check-rc1-reliability.sh)
+ (cd node && python3 -B scripts/ci/qa.py check --plan qa/rc1-input-bounds.json --out "$BUILD_ROOT/qa")
+diff --git a/assemble.py b/assemble.py
+--- a/assemble.py
++++ b/assemble.py
+@@ -11,8 +11,8 @@
+ subprocess.run([sys.executable, '-IB', str(src / 'node/scripts/ci/qa.py'), 'plan'],
+                cwd=src / 'node', check=True, stdout=subprocess.DEVNULL)
+ out.mkdir(parents=True,exist_ok=True)
+-name='bdag-community-v0.3.0-rc1-linux-amd64'
+-ver='stack-v0.3.0-rc1'
++name='bdag-community-v0.3.0-rc1.1-linux-amd64'
++ver='stack-v0.3.0-rc1.1'
+ bins='bdagrig blockdag-node nodeworker dashboard dashboard-api node-dashboard mining-pool pool-payer pool-wallet-init pool-schema-init poolworker'.split()
+ def sha(p):
+  with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+diff --git a/node/core/blockchain/executed_frontier.go b/node/core/blockchain/executed_frontier.go
+--- a/node/core/blockchain/executed_frontier.go
++++ b/node/core/blockchain/executed_frontier.go
+@@ -2,6 +2,9 @@
+ 
+ import (
+ 	"context"
++	dag "github.com/BlockdagNetworkLabs/bdag/blockdag"
++	core "github.com/BlockdagNetworkLabs/bdag/core/fastsync"
++	"github.com/ethereum/go-ethereum/common"
+ 	"github.com/ethereum/go-ethereum/ethdb"
+ )
+ 
+@@ -14,6 +17,41 @@
+ 		return none, 0, ethdb.ErrAncientPrefixBusy
+ 	}
+ 	defer b.chainLock.RUnlock()
++	return b.executedFrontierLocked(ctx)
++}
++
++// Compare a recent predecessor only for deciding whether to retry ordinary
++// block intake. It cannot be used for checkpoint serving. The public
++// FractalHistoryAnchor continues to require the full confirmation depth.
++func (b *BlockChain) ExecutedPredecessor(ctx context.Context, order uint64) (LivePairBoundary, error) {
++	var none LivePairBoundary
++	if ctx == nil || ctx.Err() != nil || b == nil || order == 0 || !b.chainLock.TryRLock() {
++		return none, errLivePairBoundary
++	}
++	defer b.chainLock.RUnlock()
++	epoch := b.evmChainLock.Generation()
++	p, _, err := b.executedFrontierLocked(ctx)
++	if err != nil || order >= p.NativeOrder || p.NativeOrder-order > dag.StableConfirmations {
++		return none, errLivePairBoundary
++	}
++	header := b.bdagChain.ETHChain().Ether().BlockChain().GetHeaderByNumber
++	one := b.GetBlockByOrder(order)
++	if one == nil {
++		return none, errLivePairBoundary
++	}
++	cp, err := fastSyncCheckpointFromBlock(one, order, p.ChainID, core.Hash(p.NativeGenesis), header)
++	if err != nil || cp.EVMNumber > p.EVMNumber || b.checkSelectedRootLocked(one, order, header) != nil {
++		return none, errLivePairBoundary
++	}
++	root, err := nativeCheckpointRoot(one)
++	if err != nil || ctx.Err() != nil || b.evmChainLock.Generation() != epoch {
++		return none, errLivePairBoundary
++	}
++	return LivePairBoundary{ChainID: p.ChainID, NativeGenesis: p.NativeGenesis, NativeOrder: order, NativeHash: common.Hash(cp.NativeTip), NativeRoot: common.Hash(root), EVMGenesis: p.EVMGenesis, EVMNumber: cp.EVMNumber, EVMHash: common.Hash(cp.EVMHash), EVMRoot: common.Hash(cp.EVMStateRoot)}, nil
++}
++
++func (b *BlockChain) executedFrontierLocked(ctx context.Context) (LivePairBoundary, uint64, error) {
++	var none LivePairBoundary
+ 	epoch := b.evmChainLock.Generation()
+ 	if epoch&1 != 0 || b.bd == nil || b.bdagChain == nil || b.noVerify || b.params == nil || b.params.GenesisHash == nil || !b.StartupEVMVerified() {
+ 		return none, 0, errLivePairBoundary
+diff --git a/node/p2p/fractal_catchup.go b/node/p2p/fractal_catchup.go
+--- a/node/p2p/fractal_catchup.go
++++ b/node/p2p/fractal_catchup.go
+@@ -5,6 +5,7 @@
+ 	"errors"
+ 	"fmt"
+ 	"os"
++	"runtime"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+@@ -23,6 +24,7 @@
+ }
+ type catchupClock struct {
+ 	production productionWatch
++	restart    stationaryRecovery
+ 	closing    atomic.Bool
+ 	group      atomic.Pointer[historyGroup]
+ 	idle       atomic.Pointer[time.Time]
+@@ -41,7 +43,7 @@
+ 		return true
+ 	}
+ 	if order == 0 {
+-		c.wait.Store(true)
++		c.hardHold()
+ 		return true
+ 	}
+ 	h := c.head.Load()
+@@ -54,8 +56,8 @@
+ 		c.head.Store(h)
+ 	}
+ 	if needsCheckpoint(order, h.at, now) {
+-		// A stale local chain stays behind until the verified database handoff
+-		// opens a fresh service. A clock correction alone cannot clear this hold.
++		// Time passing or a clock correction cannot clear the hold. An
++		// untouched, stationary pair can separately prove agreement.
+ 		if !h.at.IsZero() && !h.at.After(now) {
+ 			c.wait.Store(true)
+ 		}
+@@ -74,18 +76,18 @@
+ 	c.seen.Do(func() {
+ 		root, err := os.OpenRoot(dir)
+ 		if err != nil {
+-			c.wait.Store(true)
++			c.hardHold()
+ 			return
+ 		}
+ 		defer root.Close()
+ 		_, err = root.Lstat(pendingName(generation))
+ 		if !errors.Is(err, os.ErrNotExist) {
+-			c.wait.Store(true)
++			c.hardHold()
+ 		}
+ 	})
+ }
+ func (c *catchupClock) hold(dir, generation string) bool {
+-	c.wait.Store(true)
++	c.hardHold()
+ 	c.persist.Do(func() {
+ 		root, err := os.OpenRoot(dir)
+ 		if err != nil {
+@@ -127,7 +129,7 @@
+ 		return true
+ 	}
+ 	if needsCheckpoint(order, at, now) {
+-		c.wait.Store(true)
++		c.hardHold()
+ 	}
+ 	return c.wait.Load()
+ }
+@@ -137,27 +139,48 @@
+ 		return false
+ 	}
+ 	s.catchup.inspect(s.cfg.DataDir, s.cfg.VerifiedChainStorageRoot)
++	// Only an observed read race warrants one new snapshot. Never let a
++	// missing or invalid mapping inherit an earlier successful result.
++	for attempt := 0; ; attempt++ {
++		pending, retry := s.fractalSample(intake)
++		if !retry || attempt != 0 {
++			return pending
++		}
++		runtime.Gosched()
++	}
++}
++func (s *Service) fractalSample(intake bool) (bool, bool) {
+ 	if s.catchup.wait.Load() {
+-		return true
++		if intake && !s.catchup.restart.hard.Load() && s.oldLocalTip(time.Now()) && s.stationaryAllowed(time.Now(), false) {
++			return false, false
++		}
++		return true, false
+ 	}
+ 	b := s.BlockChain()
+ 	if b == nil {
+-		return true
++		return true, false
+ 	}
+ 	best := b.BestSnapshot()
+ 	if best == nil || best.GraphState == nil {
+-		return true
++		return true, false
+ 	}
+ 	now := time.Now()
+-	if _, _, _, valid, known := b.CommittedEVMHead(); known && !valid {
++	if s.catchup.restart.proof.Load() != nil && s.oldLocalTip(now) && s.stationaryAllowed(now, false) {
++		// Intake only. An old tip still cannot vote, serve or start backups.
++		return !intake, false
++	}
++	if _, _, _, valid, known := b.CommittedEVMHead(); !known {
++		return true, true
++	} else if !valid {
+ 		if !intake {
+-			return true
++			return true, false
+ 		}
+ 		order := best.GraphState.GetMainOrder()
+ 		at, ok := b.InheritedTipTime(best.Hash, order, now)
+-		return s.catchup.inheritedPending(order, at, now, ok && b.BestSnapshot() == best)
+-	}
+-	return s.catchup.pending(best.GraphState.GetMainOrder(), best.Hash, now, func() (time.Time, bool) {
++		return s.catchup.inheritedPending(order, at, now, ok && b.BestSnapshot() == best), false
++	}
++	raced := false
++	blocked := s.catchup.pending(best.GraphState.GetMainOrder(), best.Hash, now, func() (time.Time, bool) {
+ 		header, err := b.HeaderByHash(&best.Hash)
+ 		if err != nil || header.Timestamp.IsZero() || header.Timestamp.After(now) {
+ 			return time.Time{}, false
+@@ -170,13 +193,18 @@
+ 			}
+ 		})
+ 		if !ok || evm.IsZero() || b.BestSnapshot() != best {
++			raced = true
+ 			return time.Time{}, false
+ 		}
+ 		if evm.Before(header.Timestamp) {
+ 			return evm, true
+ 		}
+ 		return header.Timestamp, true
+-	}) || !b.StartupEVMVerified()
++	})
++	if raced || best != b.BestSnapshot() {
++		return true, true
++	}
++	return blocked || !b.StartupEVMVerified(), false
+ }
+ 
+ // Peers with no paired state can still supply corroborated windows. They
+@@ -191,7 +219,7 @@
+ 	// transfer progress earns the bounded PeerSync staging lease.
+ 	a := s.fractalDiscovery.Load()
+ 	if s.cfg.FractalAutoFallback {
+-		return !s.catchup.closing.Load() && allowHistoryWindow(a, s.peerReceiver.Load(), time.Now(), s.catchup.idle.Load()) && s.catchup.wait.Load() && s.catchup.hold(s.cfg.DataDir, s.cfg.VerifiedChainStorageRoot)
++		return !s.catchup.closing.Load() && allowHistoryWindow(a, s.peerReceiver.Load(), time.Now(), s.catchup.idle.Load()) && s.catchup.wait.Load() && s.historyWorkExists() && s.catchup.hold(s.cfg.DataDir, s.cfg.VerifiedChainStorageRoot)
+ 	}
+ 	if a == nil || a.Offers != 0 || a.HistoryConflicts != 0 {
+ 		return false
+diff --git a/node/p2p/fractal_checkpoint_service.go b/node/p2p/fractal_checkpoint_service.go
+--- a/node/p2p/fractal_checkpoint_service.go
++++ b/node/p2p/fractal_checkpoint_service.go
+@@ -61,6 +61,8 @@
+ 	if err == nil {
+ 		s.host.SetStreamHandler(referralProtocol, witnessResponder(s.replyToWitnessRequest))
+ 		s.host.SetStreamHandler(compareProtocol, compareResponder(s.comparisonRecord))
++		s.host.SetStreamHandler(stationaryProtocol, comparisonHandler(stationaryProtocol, s.stationaryRecord))
++		s.host.SetStreamHandler(predecessorProtocol, comparisonHandler(predecessorProtocol, s.predecessorRecord))
+ 		s.witnessServer = srv
+ 	}
+ 	return err
+diff --git a/node/p2p/fractal_discovery.go b/node/p2p/fractal_discovery.go
+--- a/node/p2p/fractal_discovery.go
++++ b/node/p2p/fractal_discovery.go
+@@ -100,6 +100,7 @@
+ 	req := fs.BootstrapRequest{ChainID: evmparams.BdagMainnetChainConfig.ChainID.Uint64(), Genesis: core.Hash(*s.cfg.Params.GenesisHash)}
+ 	s.fractalDiscovery.Store(&json.FractalDiscoveryStatus{State: "waiting_for_peers", ObservedUnix: time.Now().Unix()})
+ 	go s.captureTrial(s.Context())
++	go s.watchStationary(s.Context())
+ 	go func(ctx context.Context) {
+ 		next := time.NewTimer(time.Second)
+ 		defer next.Stop()
+diff --git a/node/p2p/fractal_mainnet_sources.go b/node/p2p/fractal_mainnet_sources.go
+--- a/node/p2p/fractal_mainnet_sources.go
++++ b/node/p2p/fractal_mainnet_sources.go
+@@ -219,7 +219,7 @@
+ 		return nil
+ 	}
+ 	s.primeVerification(ctx, view, live, workers)
+-	localProvider := s.history.mainnet.usable(time.Now(), true) && !s.FractalCatchupPending()
++	localProvider := s.history.mainnet.usable(time.Now(), true) && !s.comparisonBlocked()
+ 	canVerify := localProvider && s.MainnetVerificationReady()
+ 	var wg sync.WaitGroup
+ 	jobs := make(chan int, len(live))
+diff --git a/node/p2p/fractal_peer_receive.go b/node/p2p/fractal_peer_receive.go
+--- a/node/p2p/fractal_peer_receive.go
++++ b/node/p2p/fractal_peer_receive.go
+@@ -238,6 +238,10 @@
+ 				}
+ 			}
+ 		}
++		// The progress counters are reset on a new survey. Preserve the veto
++		// while the receiver still owns incomplete work from the prior one.
++		r.service.catchup.restart.retained.Store(r.draft != nil || r.previous.Manifest.Size != 0 ||
++			r.work.verified != 0 || time.Now().Before(r.resumeUntil))
+ 		r.service.peerReceiver.Store(&snapshot)
+ 	}
+ 	if r.last != state {
+diff --git a/node/p2p/fractal_publication.go b/node/p2p/fractal_publication.go
+--- a/node/p2p/fractal_publication.go
++++ b/node/p2p/fractal_publication.go
+@@ -45,6 +45,8 @@
+ 		if s.host != nil {
+ 			s.host.RemoveStreamHandler(referralProtocol)
+ 			s.host.RemoveStreamHandler(compareProtocol)
++			s.host.RemoveStreamHandler(stationaryProtocol)
++			s.host.RemoveStreamHandler(predecessorProtocol)
+ 		}
+ 		witness.Close()
+ 	}
+diff --git a/node/p2p/mainnet_compare.go b/node/p2p/mainnet_compare.go
+--- a/node/p2p/mainnet_compare.go
++++ b/node/p2p/mainnet_compare.go
+@@ -39,8 +39,11 @@
+ 	return len(ids) >= 2
+ }
+ func compareValue(question [40]byte, p fs.WitnessPoint, requester, responder peer.ID) [32]byte {
++	return comparisonValue(compareProtocol, question, p, requester, responder)
++}
++func comparisonValue(protocol lp.ID, question [40]byte, p fs.WitnessPoint, requester, responder peer.ID) [32]byte {
+ 	h := sha256.New()
+-	h.Write([]byte(compareProtocol))
++	h.Write([]byte(protocol))
+ 	h.Write(question[:])
+ 	for _, id := range []peer.ID{requester, responder} {
+ 		binary.Write(h, binary.BigEndian, uint32(len(id)))
+@@ -53,6 +56,9 @@
+ 	return [32]byte(h.Sum(nil))
+ }
+ func compareResponder(lookup func(peer.ID, string, uint64) (fs.WitnessPoint, bool)) network.StreamHandler {
++	return comparisonHandler(compareProtocol, lookup)
++}
++func comparisonHandler(protocol lp.ID, lookup func(peer.ID, string, uint64) (fs.WitnessPoint, bool)) network.StreamHandler {
+ 	slots := make(chan struct{}, 8)
+ 	return func(st network.Stream) {
+ 		select {
+@@ -76,37 +82,46 @@
+ 		if !ok || order < lastMainnetOrder || p.Checkpoint.NativeOrder != order || p.Checkpoint.ChainID != 1404 {
+ 			return
+ 		}
+-		response := compareValue(q, p, link.RemotePeer(), link.LocalPeer())
++		response := comparisonValue(protocol, q, p, link.RemotePeer(), link.LocalPeer())
+ 		if n, e := st.Write(response[:]); e != nil || n != 32 {
+ 			st.Reset()
+ 		}
+ 	}
+ }
+ func comparePeer(ctx context.Context, h boundFractalHost, p fs.WitnessPoint) bool {
++	return compareSession(ctx, h, p, compareProtocol) == pointConfirmed
++}
++func compareSession(ctx context.Context, h boundFractalHost, p fs.WitnessPoint, protocol lp.ID) sourcePointResult {
+ 	if ctx == nil || ctx.Err() != nil || h.valid == nil || !h.valid() || p.Checkpoint.NativeOrder < lastMainnetOrder || p.Checkpoint.ChainID != 1404 {
+-		return false
++		return pointUnavailable
+ 	}
+ 	var q [40]byte
+ 	binary.BigEndian.PutUint64(q[:8], p.Checkpoint.NativeOrder)
+ 	if _, e := rand.Read(q[8:]); e != nil {
+-		return false
+-	}
+-	st, err := h.NewStream(ctx, h.peer, compareProtocol)
++		return pointUnavailable
++	}
++	st, err := h.NewStream(ctx, h.peer, protocol)
+ 	if err != nil {
+-		return false
++		return pointUnavailable
+ 	}
+ 	defer st.Close()
+ 	if st.SetDeadline(time.Now().Add(3*time.Second)) != nil {
+-		return false
++		return pointUnavailable
+ 	}
+ 	if n, e := st.Write(q[:]); n != len(q) || e != nil {
+-		return false
++		return pointUnavailable
+ 	}
+ 	var out [32]byte
+ 	if _, e := io.ReadFull(st, out[:]); e != nil {
+-		return false
+-	}
+-	return out == compareValue(q, p, st.Conn().LocalPeer(), h.peer) && ctx.Err() == nil && h.valid()
++		return pointUnavailable
++	}
++	if ctx.Err() != nil || !h.valid() {
++		return pointUnavailable
++	}
++	if out != comparisonValue(protocol, q, p, st.Conn().LocalPeer(), h.peer) {
++		return pointRejected
++	}
++	return pointConfirmed
+ }
+ 
+ // The local polling position is deliberately three confirmation windows
+@@ -121,7 +136,7 @@
+ 	var z fs.WitnessPoint
+ 	m := &s.history.mainnet
+ 	v := m.view.Load()
+-	if !comparisonOrderAllowed(v, order) || !m.usable(time.Now(), true) || s.FractalCatchupPending() || !s.logicalFullPeer(id) {
++	if !comparisonOrderAllowed(v, order) || !m.usable(time.Now(), true) || s.comparisonBlocked() || !s.logicalFullPeer(id) {
+ 		return z, false
+ 	}
+ 	pe := s.Peers().Get(id)
+@@ -146,7 +161,7 @@
+ // sync, block intake, mining or publication is minted here.
+ func (s *Service) primeVerification(ctx context.Context, v *mainnetObservation, live []liveContact, workers int) {
+ 	m := &s.history.mainnet
+-	if workers <= 0 || !m.usable(time.Now(), true) || s.FractalCatchupPending() || s.mainnetQuorum() || m.comparison.Load().usable(v, time.Now()) || !m.comparing.CompareAndSwap(false, true) {
++	if workers <= 0 || !m.usable(time.Now(), true) || s.comparisonBlocked() || s.MainnetWitnessReady() || m.comparison.Load().usable(v, time.Now()) || !m.comparing.CompareAndSwap(false, true) {
+ 		return
+ 	}
+ 	defer m.comparing.Store(false)
+@@ -203,9 +218,9 @@
+ 	// their first two V2 contacts are still waiting for each other.
+ 	// This path cannot start mining, publish an offer or admit a transfer.
+ 	v := m.view.Load()
+-	if v == nil || !m.usable(time.Now(), true) || s.FractalCatchupPending() {
++	if v == nil || !m.usable(time.Now(), true) || s.comparisonBlocked() {
+ 		return false
+ 	}
+ 	ready := m.comparison.Load().usable(v, time.Now()) || s.tailProofs(true).canCompare()
+-	return ready && m.view.Load() == v && m.usable(time.Now(), true) && !s.FractalCatchupPending()
+-}
++	return ready && m.view.Load() == v && m.usable(time.Now(), true) && !s.comparisonBlocked()
++}
+diff --git a/node/p2p/production_ready.go b/node/p2p/production_ready.go
+--- a/node/p2p/production_ready.go
++++ b/node/p2p/production_ready.go
+@@ -3,13 +3,14 @@
+ import (
+ 	"github.com/BlockdagNetworkLabs/bdag/params"
+ 	"github.com/ethereum/go-ethereum/common"
++	"runtime"
+ 	"sync"
+ 	"time"
+ )
+ 
+ // Sync readiness is local. Serving paired state still requires V2 witnesses.
+ func (s *Service) MainnetSyncReady() bool {
+-	return s != nil && s.cfg != nil && s.cfg.Params == &params.MainNetParams && s.cfg.FractalAutoFallback && s.liveTailProofs().canCompare()
++	return s != nil && s.cfg != nil && s.cfg.Params == &params.MainNetParams && s.cfg.FractalAutoFallback && (s.liveTailProofs().canCompare() || s.stationaryAllowed(time.Now(), true))
+ }
+ 
+ type productionSample struct {
+@@ -53,10 +54,26 @@
+ 	if s.catchup.closing.Load() || s.FractalCatchupPending() || !s.IsCurrent() {
+ 		return false
+ 	}
++	for attempt := 0; ; attempt++ {
++		ready, raced := s.productionSampleReady()
++		if !raced || attempt != 0 {
++			return ready
++		}
++		runtime.Gosched()
++		if s.FractalCatchupPending() || !s.IsCurrent() {
++			return false
++		}
++	}
++}
++
++func (s *Service) productionSampleReady() (bool, bool) {
+ 	b := s.BlockChain()
++	if b == nil {
++		return false, false
++	}
+ 	best := b.BestSnapshot()
+ 	if best == nil || best.GraphState == nil {
+-		return false
++		return false, false
+ 	}
+ 	p := productionSample{order: best.GraphState.GetMainOrder(), native: best.Hash}
+ 	var stamp uint64
+@@ -67,8 +84,18 @@
+ 		}
+ 	})
+ 	now := time.Now()
+-	if !ok || stamp == 0 || stamp > uint64(now.Unix()) || needsCheckpoint(p.order, time.Unix(int64(stamp), 0), now) || best != b.BestSnapshot() {
+-		return false
++	if !ok || best != b.BestSnapshot() {
++		return false, true
+ 	}
+-	return s.catchup.production.observe(p)
++	if stamp == 0 || stamp > uint64(now.Unix()) || needsCheckpoint(p.order, time.Unix(int64(stamp), 0), now) || s.catchup.wait.Load() || s.catchup.closing.Load() {
++		return false, false
++	}
++	h := s.catchup.head.Load()
++	if h == nil || h.hash != best.Hash || h.order != p.order {
++		return false, true
++	}
++	if s.catchup.restart.conflicts(h) {
++		return false, false
++	}
++	return s.catchup.production.observe(p), false
+ }
+diff --git a/node/p2p/readiness_report_test.go b/node/p2p/readiness_report_test.go
+new file mode 100644
+--- /dev/null
++++ b/node/p2p/readiness_report_test.go
+@@ -0,0 +1,53 @@
++package p2p
++
++import (
++	"github.com/ethereum/go-ethereum/common"
++	"testing"
++	"time"
++)
++
++// Reconstruct only the production monitor and local age checks from RC1.
++// No network, fork choice, template, share or live block is simulated here.
++func TestRC1ReportedTransitions(t *testing.T) {
++	now := time.Unix(1798675000, 0)
++	start := productionSample{38430000, common.Hash{1}, 37300000, common.Hash{3}}
++	next := productionSample{38430001, common.Hash{2}, 37300001, common.Hash{4}}
++	replacement := productionSample{38430001, common.Hash{5}, 37300001, common.Hash{6}}
++	successor := productionSample{38430002, common.Hash{7}, 37300002, common.Hash{8}}
++	for _, sec := range []int{3, 120, 179, 180, 200, 600} {
++		var watches [3]productionWatch
++		var clocks [3]catchupClock
++		restartHeld, replacedHeld, ageHeld := 0, 0, 0
++		for i := range watches {
++			w := &watches[i]
++			if !w.observe(start) && !w.observe(start) {
++				restartHeld++
++			}
++			if !w.observe(next) {
++				t.Fatal("control failed to release on progress")
++			}
++			if !w.observe(replacement) && !w.observe(replacement) {
++				replacedHeld++
++			}
++			if !w.observe(successor) {
++				t.Fatal("first successor did not restore watch")
++			}
++			c := &clocks[i]
++			if c.pending(start.order, start.native, now.Add(time.Duration(sec)*time.Second), func() (time.Time, bool) { return now, true }) {
++				ageHeld++
++			}
++			if c.wait.Load() != (sec >= 180) {
++				t.Fatal("boundary", sec)
++			}
++		}
++		if restartHeld != 3 || replacedHeld != 3 || ageHeld != map[bool]int{true: 3}[sec >= 180] {
++			t.Fatal("unexpected transition")
++		}
++		t.Logf("silence=%ds new_watch_held=%d replacement_held=%d age_latched=%d/3", sec, restartHeld, replacedHeld, ageHeld)
++	}
++	var c catchupClock
++	if !c.pending(start.order, start.native, now, func() (time.Time, bool) { return time.Time{}, false }) || c.wait.Load() || c.pending(start.order, start.native, now, func() (time.Time, bool) { return now, true }) {
++		t.Fatal("read miss incorrectly persisted")
++	}
++	t.Log("incomplete lookup held once, next stable read cleared without a latch")
++}
+diff --git a/node/p2p/stationary_mining.go b/node/p2p/stationary_mining.go
+new file mode 100644
+--- /dev/null
++++ b/node/p2p/stationary_mining.go
+@@ -0,0 +1,485 @@
++package p2p
++
++import (
++	"context"
++	"net/netip"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	dag "github.com/BlockdagNetworkLabs/bdag/blockdag"
++	fs "github.com/BlockdagNetworkLabs/bdag/p2p/fastsync"
++	"github.com/BlockdagNetworkLabs/bdag/params"
++	"github.com/ethereum/go-ethereum/common"
++	"github.com/libp2p/go-libp2p/core/peer"
++	lp "github.com/libp2p/go-libp2p/core/protocol"
++)
++
++// This read-only challenge compares one executed tip, including both roots.
++// It is deliberately separate from stable checkpoint queries and from a
++// provider's claim about a transferable generation. No state is imported.
++const stationaryProtocol lp.ID = "/blockdag/mainnet/executed-tip-comparison/1.0.0"
++const predecessorProtocol lp.ID = "/blockdag/mainnet/executed-predecessor-comparison/1.0.0"
++const stationaryTTL = 8 * time.Second
++
++type tipReceipt struct {
++	point       fs.WitnessPoint
++	intakeOnly  bool
++	at          time.Time
++	rows        []localTailReply
++	connections map[peer.ID]string
++}
++
++type stationaryRecovery struct {
++	mu       sync.Mutex
++	hard     atomic.Bool
++	retained atomic.Bool
++	proof    atomic.Pointer[tipReceipt]
++	conflict atomic.Pointer[fs.WitnessPoint]
++}
++
++func (c *catchupClock) hardHold() {
++	c.restart.mu.Lock()
++	defer c.restart.mu.Unlock()
++	c.restart.hard.Store(true)
++	c.wait.Store(true)
++	c.restart.proof.Store(nil)
++}
++
++// Only a time-based veto can be retired here. A failed marker read, an
++// unfinished generation, genesis and inherited invalidity are irreversible
++// in this process. No file is created, removed or rewritten by this path.
++func (c *catchupClock) retireAge(r *tipReceipt, now time.Time) bool {
++	c.restart.mu.Lock()
++	defer c.restart.mu.Unlock()
++	h := c.head.Load()
++	if r == nil || c.restart.proof.Load() != r || c.restart.hard.Load() || c.restart.retained.Load() || c.held.Load() || c.closing.Load() || h == nil ||
++		uint64(h.order) != r.point.Checkpoint.NativeOrder || h.hash != common.Hash(r.point.Checkpoint.NativeTip) ||
++		!r.live(r.point, now) || h.at.IsZero() || h.at.After(now) {
++		return false
++	}
++	c.wait.Store(false)
++	return true
++}
++
++func (s *Service) oldLocalTip(now time.Time) bool {
++	h := s.catchup.head.Load()
++	return h != nil && h.order > 0 && !h.at.IsZero() && !now.Before(h.at) && needsCheckpoint(h.order, h.at, now)
++}
++
++// Do not turn a quiet network into a durable unfinished replay. Require
++// missing history on a verified link before the first age-only history write.
++func (s *Service) historyWorkExists() bool {
++	h := s.catchup.head.Load()
++	if h == nil || s.catchup.restart.hard.Load() {
++		return true
++	}
++	g := s.catchup.group.Load()
++	if g == nil || s.sy == nil {
++		return false
++	}
++	orders := make(map[netip.Addr]uint64)
++	for _, l := range g.links {
++		if !g.contains(l.id, l.conn) {
++			continue
++		}
++		p := s.Peers().Get(l.id)
++		if p == nil {
++			continue
++		}
++		st, err := p.StatsSnapshot()
++		if err == nil && st != nil && st.ChainStateConnectionID == l.conn && st.GraphState != nil && p.IsConsensus() && l.live() {
++			k := l.addr.Unmap()
++			orders[k] = max(orders[k], uint64(st.GraphState.GetMainOrder()))
++		}
++	}
++	return enoughHistory(uint64(h.order), orders)
++}
++func enoughHistory(local uint64, orders map[netip.Addr]uint64) bool {
++	var heads []uint64
++	unique := map[netip.Addr]uint64{}
++	for a, v := range orders {
++		a = a.Unmap()
++		if a.IsGlobalUnicast() {
++			unique[a] = max(unique[a], v)
++		}
++	}
++	for _, v := range unique {
++		heads = append(heads, v)
++	}
++	return witnessedHead(local, ^uint64(0), heads) > local
++}
++
++func (s *Service) cleanStationaryStore(now time.Time) bool {
++	if s == nil || s.cfg == nil || s.cfg.Params != &params.MainNetParams || !s.cfg.FractalAutoFallback ||
++		s.fractalQuarantine != nil || s.catchup.closing.Load() ||
++		s.catchup.restart.hard.Load() || s.catchup.restart.retained.Load() || s.catchup.held.Load() || !s.history.mainnet.usable(now, true) ||
++		s.cfg.WritableStageBusy != nil && s.cfg.WritableStageBusy.Load() {
++		return false
++	}
++	if a := s.fractalDiscovery.Load(); a != nil && (a.HistoryConflicts != 0 || a.PairedConflicts != 0) {
++		return false
++	}
++	if r := s.peerReceiver.Load(); r != nil {
++		switch r.State {
++		case "checking_mainnet", "ordinary_sync", "no_checked_publisher", "no_valid_offer", "archive_history", "waiting_for_valid_successor", "waiting_for_fresher_pair":
++		default:
++			return false
++		}
++		if r.Verified != 0 || r.Received != 0 || r.Reused != 0 || r.Order != 0 {
++			return false
++		}
++	}
++	return true
++}
++
++// Check the selected local stores without relying on the previous RPC or
++// on an advertised height. A held or changing store cannot answer.
++func (s *Service) stationaryPoint(ctx context.Context, now time.Time) (fs.WitnessPoint, bool) {
++	var none fs.WitnessPoint
++	if !s.cleanStationaryStore(now) {
++		return none, false
++	}
++	c := &s.catchup
++	c.inspect(s.cfg.DataDir, s.cfg.VerifiedChainStorageRoot)
++	if c.restart.hard.Load() {
++		return none, false
++	}
++	b := s.BlockChain()
++	if b == nil {
++		return none, false
++	}
++	best := b.BestSnapshot()
++	if best == nil || best.GraphState == nil || best.GraphState.GetMainOrder() <= lastMainnetOrder {
++		return none, false
++	}
++	p, stamp, err := b.ExecutedFrontier(ctx)
++	if err != nil || p.NativeHash != best.Hash || p.NativeOrder != uint64(best.GraphState.GetMainOrder()) ||
++		stamp == 0 || stamp > uint64(now.Unix()) {
++		return none, false
++	}
++	h, err := b.HeaderByHash(&best.Hash)
++	if err != nil || h.Timestamp.IsZero() || h.Timestamp.After(now) {
++		return none, false
++	}
++	// Avoid polling moving heads. The older timestamp by itself is never evidence.
++	if now.Sub(h.Timestamp) < 2*time.Second || now.Sub(time.Unix(int64(stamp), 0)) < 2*time.Second {
++		return none, false
++	}
++	order, current, ok := b.TryMiningReadinessSnapshot()
++	point := peerPoint(executedBoundary(p))
++	return point, ok && current && order == p.NativeOrder && validPeerPoint(point) && b.BestSnapshot() == best && s.cleanStationaryStore(time.Now())
++}
++
++func (s *Service) stationaryRecord(id peer.ID, conn string, order uint64) (fs.WitnessPoint, bool) {
++	return s.compareExecutedRecord(id, conn, order, false)
++}
++func (s *Service) predecessorRecord(id peer.ID, conn string, order uint64) (fs.WitnessPoint, bool) {
++	return s.compareExecutedRecord(id, conn, order, true)
++}
++func (s *Service) compareExecutedRecord(id peer.ID, conn string, order uint64, predecessor bool) (fs.WitnessPoint, bool) {
++	var none fs.WitnessPoint
++	if conn == "" || id == "" || s.sy == nil || !s.logicalFullPeer(id) {
++		return none, false
++	}
++	p := s.Peers().Get(id)
++	if p == nil || p.IsBad() || p.InVerifiedBackoff() {
++		return none, false
++	}
++	st, e := p.StatsSnapshot()
++	if e != nil || st == nil || st.ChainStateConnectionID != conn {
++		return none, false
++	}
++	point, ok := s.stationaryPoint(s.Context(), time.Now())
++	if !ok || !predecessor {
++		return point, ok && point.Checkpoint.NativeOrder == order
++	}
++	head := point.Checkpoint.NativeOrder
++	if order <= lastMainnetOrder || head <= order || head-order > dag.StableConfirmations {
++		return none, false
++	}
++	prior, err := s.BlockChain().ExecutedPredecessor(s.Context(), order)
++	if err != nil {
++		return none, false
++	}
++	current, ok := s.stationaryPoint(s.Context(), time.Now())
++	v := peerPoint(executedBoundary(prior))
++	return v, ok && current == point && validPeerPoint(v) && v.Checkpoint.NativeOrder == order
++}
++
++func (r *tipReceipt) live(point fs.WitnessPoint, now time.Time) bool {
++	return r != nil && !now.Before(r.at) && now.Sub(r.at) < stationaryTTL && r.point == point &&
++		validPeerPoint(point) && checkedLocalTail(r.rows)
++}
++
++func (r *tipReceipt) usable(p fs.WitnessPoint, now time.Time, mining bool) bool {
++	return r.live(p, now) && (!mining || !r.intakeOnly)
++}
++
++// Peer graphs can veto a decision but never supply a positive state vote.
++// A different or advancing tip on an eligible session blocks a template.
++// Successor intake can still use the already checked session for validation.
++func graphAllowsStanding(tip livePosition, peers []liveContact) bool {
++	return graphWithin(tip, peers, 0)
++}
++func graphWithin(tip livePosition, peers []liveContact, allowedLead uint64) bool {
++	for _, l := range peers {
++		if l.graph.Order > tip.Order && l.graph.Order-tip.Order > allowedLead || (l.graph.Order == tip.Order && l.graph.Block != tip.Block) {
++			return false
++		}
++	}
++	return true
++}
++
++func (s *Service) sameTipEvidence(now time.Time, mining bool) (*tipReceipt, bool) {
++	r := s.catchup.restart.proof.Load()
++	if r == nil || now.Before(r.at) || now.Sub(r.at) >= stationaryTTL {
++		return nil, false
++	}
++	point, ok := s.stationaryPoint(s.Context(), now)
++	if !ok || !r.usable(point, now, mining) {
++		return nil, false
++	}
++	local := livePosition{point.Checkpoint.NativeOrder, common.Hash(point.Checkpoint.NativeTip)}
++	var allowedLead uint64
++	if !mining {
++		allowedLead = dag.StableConfirmations
++	}
++	if !graphWithin(local, liveContacts(s, s.boundFractalCandidates(), now), allowedLead) {
++		return nil, false
++	}
++	return r, s.catchup.restart.proof.Load() == r && s.cleanStationaryStore(time.Now())
++}
++
++// A match at the exact frontier only lets the existing cold-comparison
++// handshake run. Full reference and stable-overlap admission is still needed.
++func (s *Service) comparisonBlocked() bool {
++	if !s.FractalCatchupPending() {
++		return false
++	}
++	now := time.Now()
++	if !s.oldLocalTip(now) {
++		return true
++	}
++	_, ok := s.sameTipEvidence(now, false)
++	return !ok
++}
++
++func (s *Service) stationaryAllowed(now time.Time, mining bool) bool {
++	r, ok := s.sameTipEvidence(now, mining)
++	if !ok || !s.mainnetQuorum() {
++		return false
++	}
++	return s.acceptStanding(r, time.Now(), s.mainnetLink)
++}
++
++func (s *Service) acceptStanding(r *tipReceipt, now time.Time, approved func(peer.ID, string) bool) bool {
++	if r == nil || !r.live(r.point, now) || approved == nil {
++		return false
++	}
++	// Recheck stable source admission on the very same connections used
++	// for the frontier. Do not combine an unrelated quorum with two replies.
++	rows := make([]localTailReply, 0, len(r.rows))
++	for _, row := range r.rows {
++		if row.result != pointConfirmed || row.live == nil || !row.live() {
++			continue
++		}
++		link := r.connections[row.id]
++		if link != "" && approved(row.id, link) {
++			rows = append(rows, row)
++		}
++	}
++	if !checkedLocalTail(rows) || !s.cleanStationaryStore(now) || s.catchup.restart.proof.Load() != r {
++		return false
++	}
++	// The only successful renewal is a clean round on this exact pair and
++	// on admitted sessions. Missing replies never clear a prior disagreement.
++	c := &s.catchup.restart
++	if bad := c.conflict.Load(); bad != nil && *bad == r.point {
++		if r.intakeOnly || !c.conflict.CompareAndSwap(bad, nil) {
++			return false
++		}
++	}
++	if s.catchup.wait.Load() && !s.catchup.retireAge(r, now) {
++		return false
++	}
++	return c.proof.Load() == r && s.cleanStationaryStore(now)
++}
++
++func (c *stationaryRecovery) rejectPoint(p fs.WitnessPoint) {
++	c.conflict.Store(&p)
++	c.proof.Store(nil)
++}
++func (c *stationaryRecovery) conflicts(h *catchupHead) bool {
++	bad := c.conflict.Load()
++	return bad != nil && (h == nil || uint64(h.order) == bad.Checkpoint.NativeOrder && h.hash == common.Hash(bad.Checkpoint.NativeTip))
++}
++
++func compareMode(local, remote livePosition) lp.ID {
++	if remote == local {
++		return stationaryProtocol
++	}
++	if remote.Order > local.Order && remote.Order-local.Order <= dag.StableConfirmations {
++		return predecessorProtocol
++	}
++	return ""
++}
++
++// Run off the miner RPC path. At most one round at a time, only on an
++// established stationary pair. Same-endpoint aliases do not add confidence.
++func (s *Service) watchStationary(ctx context.Context) {
++	ticker := time.NewTicker(time.Second)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-ticker.C:
++		}
++		if !s.cleanStationaryStore(time.Now()) {
++			s.catchup.restart.proof.Store(nil)
++			continue
++		}
++		b := s.BlockChain()
++		if b == nil {
++			continue
++		}
++		h := s.catchup.head.Load()
++		if h == nil || time.Since(h.at) < 2*time.Second {
++			continue
++		}
++		now := time.Now()
++		p, ok := s.stationaryPoint(ctx, now)
++		if !ok {
++			continue
++		}
++		live := liveContacts(s, s.boundFractalCandidates(), now)
++		local := livePosition{p.Checkpoint.NativeOrder, common.Hash(p.Checkpoint.NativeTip)}
++		if !graphWithin(local, live, dag.StableConfirmations) {
++			continue
++		}
++		var links []fractalCandidate
++		modes := map[peer.ID]lp.ID{}
++		for _, x := range live {
++			mode := compareMode(local, x.graph)
++			if mode == "" || !x.c.pairedV2 || len(x.c.host.connections) != 1 {
++				continue
++			}
++			caps, e := s.host.Peerstore().SupportsProtocols(x.c.id, mode)
++			if e == nil && len(caps) == 1 {
++				links = append(links, x.c)
++				modes[x.c.id] = mode
++			}
++		}
++		if len(links) < 2 {
++			continue
++		}
++		r := probeStanding(ctx, p, links, s.historyResources().witnessWorkers(len(links)), s.evidenceLink, modes, func(id peer.ID, conn string) {
++			// Only an independently admitted peer can veto an otherwise
++			// advancing production watch. Any mismatch vetoes this round.
++			if s.mainnetLink(id, conn) {
++				s.catchup.restart.rejectPoint(p)
++			}
++		})
++		if r == nil {
++			s.catchup.restart.proof.Store(nil)
++			continue
++		}
++		current, ok := s.stationaryPoint(ctx, time.Now())
++		if ok && r.live(current, time.Now()) {
++			s.catchup.restart.proof.Store(r)
++		}
++	}
++}
++
++func probeStanding(ctx context.Context, p fs.WitnessPoint, links []fractalCandidate, workers int, evidence func(fractalCandidate) peerEvidence, modes map[peer.ID]lp.ID, reject func(peer.ID, string)) *tipReceipt {
++	if !validPeerPoint(p) || len(links) < 2 || workers < 1 {
++		return nil
++	}
++	budget, cancel := context.WithTimeout(ctx, 3*time.Second)
++	defer cancel()
++	r := &tipReceipt{point: p, at: time.Now(), rows: make([]localTailReply, len(links)), connections: make(map[peer.ID]string)}
++	jobs := make(chan int, len(links))
++	for i, c := range links {
++		r.rows[i].result = pointUnavailable
++		if c.id == "" || c.id != c.host.peer || len(c.host.connections) != 1 || c.host.valid == nil || !c.host.valid() {
++			continue
++		}
++		for conn := range c.host.connections {
++			r.connections[c.id] = conn
++		}
++		jobs <- i
++	}
++	close(jobs)
++	var wg sync.WaitGroup
++	for range min(workers, len(links)) {
++		wg.Go(func() {
++			for i := range jobs {
++				c := links[i]
++				l := evidence(c)
++				if l.id != c.id || !l.address.Unmap().IsGlobalUnicast() || l.valid == nil || !l.valid() {
++					continue
++				}
++				mode := modes[c.id]
++				if mode != stationaryProtocol && mode != predecessorProtocol {
++					continue
++				}
++				r.rows[i] = localTailReply{id: c.id, ip: l.address, result: compareSession(budget, c.host, p, mode), live: l.valid}
++			}
++		})
++	}
++	wg.Wait()
++	for _, row := range r.rows {
++		if row.result == pointRejected && reject != nil {
++			reject(row.id, r.connections[row.id])
++		}
++		if row.result == pointConfirmed && modes[row.id] == predecessorProtocol {
++			r.intakeOnly = true
++		}
++	}
++	if budget.Err() != nil || !r.live(p, time.Now()) {
++		return nil
++	}
++	return r
++}
++
++// Keep the advancing-head rule for LiveSeal. This exception can only
++// request ordinary mining preflight. No legacy flag can manufacture a vote.
++func (s *Service) MainnetMiningHold() string {
++	if s == nil || s.cfg == nil || s.cfg.Params == nil {
++		return "node configuration unavailable"
++	}
++	if s.cfg.Params != &params.MainNetParams {
++		return ""
++	}
++	if s.catchup.closing.Load() || s.history.mainnet.repair.Load() {
++		return "Mainnet recovery or handoff in progress"
++	}
++	if s.MainnetProductionReady() {
++		return ""
++	}
++	if s.catchup.restart.hard.Load() || s.catchup.held.Load() {
++		return "FractalSync checkpoint or verified handoff is pending"
++	}
++	if b := s.BlockChain(); b != nil {
++		if _, _, _, valid, known := b.CommittedEVMHead(); known && !valid {
++			return "committed native tip is marked invalid"
++		}
++		if !b.StartupEVMVerified() || !b.WithCommittedEVMHead(func() {}) {
++			return "native/EVM head is changing, unverified, or missing state"
++		}
++	}
++	if s.stationaryAllowed(time.Now(), true) && s.IsCurrent() && s.stationaryAllowed(time.Now(), true) {
++		return ""
++	}
++	if s.catchup.restart.conflicts(s.catchup.head.Load()) {
++		return "independent peer disagrees on the selected native/EVM state"
++	}
++	if s.FractalCatchupPending() {
++		return "FractalSync checkpoint or verified handoff is pending"
++	}
++	if !s.IsCurrent() {
++		return "waiting for current locally validated chain and admitted peers"
++	}
++	return "waiting for both committed heads to advance or independent agreement on the current tip"
++}
+diff --git a/node/p2p/stationary_mining_test.go b/node/p2p/stationary_mining_test.go
+new file mode 100644
+--- /dev/null
++++ b/node/p2p/stationary_mining_test.go
+@@ -0,0 +1,502 @@
++package p2p
++
++import (
++	"context"
++	"net/netip"
++	"os"
++	"path/filepath"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	dag "github.com/BlockdagNetworkLabs/bdag/blockdag"
++	api "github.com/BlockdagNetworkLabs/bdag/core/json"
++	cfg "github.com/BlockdagNetworkLabs/bdag/p2p/common"
++	fs "github.com/BlockdagNetworkLabs/bdag/p2p/fastsync"
++	"github.com/BlockdagNetworkLabs/bdag/params"
++	"github.com/ethereum/go-ethereum/common"
++	"github.com/libp2p/go-libp2p"
++	"github.com/libp2p/go-libp2p/core/host"
++	"github.com/libp2p/go-libp2p/core/peer"
++	lp "github.com/libp2p/go-libp2p/core/protocol"
++)
++
++func quietPoint() fs.WitnessPoint {
++	p := mainnetReferences()[6]
++	p.Checkpoint.NativeOrder += 100
++	p.Checkpoint.EVMNumber += 90
++	return p
++}
++func testReceipt(at time.Time) *tipReceipt {
++	live := func() bool { return true }
++	return &tipReceipt{point: quietPoint(), at: at, rows: []localTailReply{
++		{id: "a", ip: netip.MustParseAddr("192.0.2.1"), result: pointConfirmed, live: live},
++		{id: "b", ip: netip.MustParseAddr("192.0.2.2"), result: pointConfirmed, live: live},
++	}, connections: map[peer.ID]string{"a": "A", "b": "B"}}
++}
++func TestStationaryControls(t *testing.T) {
++	now := time.Unix(1798675000, 0)
++	r := testReceipt(now)
++	if !r.live(r.point, now) || r.live(r.point, now.Add(stationaryTTL)) || r.live(r.point, now.Add(-time.Second)) {
++		t.Fatal("wrong proof lifetime")
++	}
++	for change := 0; change < 9; change++ {
++		p := r.point
++		switch change {
++		case 0:
++			p.Checkpoint.NativeOrder++
++		case 1:
++			p.Checkpoint.NativeTip[3] ^= 1
++		case 2:
++			p.NativeStateRoot[0] ^= 1
++		case 3:
++			p.Checkpoint.EVMNumber++
++		case 4:
++			p.Checkpoint.EVMHash[8] ^= 1
++		case 5:
++			p.Checkpoint.EVMStateRoot[0] ^= 1
++		case 6:
++			p.Checkpoint.Genesis[0] ^= 1
++		case 7:
++			p.EVMGenesis[0] ^= 1
++		case 8:
++			p.Checkpoint.ChainID++
++		}
++		if r.live(p, now) {
++			t.Fatal("changed input accepted", change)
++		}
++	}
++	for _, m := range []string{"duplicate", "mapped", "lost", "refused", "conflict", "missing"} {
++		v := testReceipt(now)
++		switch m {
++		case "duplicate":
++			v.rows[1].id = v.rows[0].id
++		case "mapped":
++			v.rows[1].ip = netip.MustParseAddr("::ffff:192.0.2.1")
++		case "lost":
++			v.rows[1].live = func() bool { return false }
++		case "refused":
++			v.rows[1].result = pointRejected
++		case "missing":
++			v.rows[1].result = pointUnavailable
++		case "conflict":
++			v.rows = append(v.rows, localTailReply{result: pointRejected})
++		}
++		if v.live(r.point, now) {
++			t.Fatal("bad session accepted", m)
++		}
++	}
++	local := livePosition{r.point.Checkpoint.NativeOrder, common.Hash(r.point.Checkpoint.NativeTip)}
++	if !graphAllowsStanding(local, []liveContact{{graph: local}}) {
++		t.Fatal("exact graph incorrectly vetoed")
++	}
++	for _, g := range []livePosition{{local.Order + 1, local.Block}, {local.Order, common.Hash{1}}} {
++		if graphAllowsStanding(local, []liveContact{{graph: local}, {graph: local}, {graph: g}}) {
++			t.Fatal("ignored different or higher tip")
++		}
++	}
++	if comparisonValue(stationaryProtocol, [40]byte{}, r.point, "A", "B") == compareValue([40]byte{}, r.point, "A", "B") {
++		t.Fatal("stable proof usable for current tip")
++	}
++}
++func TestStationaryRecoveryGuards(t *testing.T) {
++	now := time.Now()
++	for _, sec := range []int{120, 179, 180, 200, 600} {
++		c := new(catchupClock)
++		r := testReceipt(now)
++		tip := r.point.Checkpoint
++		d := t.TempDir()
++		c.inspect(d, "g")
++		got := c.pending(uint(tip.NativeOrder), common.Hash(tip.NativeTip), now, func() (time.Time, bool) { return now.Add(-time.Duration(sec) * time.Second), true })
++		if got != (sec >= 180) {
++			t.Fatal("age policy", sec)
++		}
++		if c.retireAge(r, now) {
++			t.Fatal("uninstalled receipt")
++		}
++		c.restart.proof.Store(r)
++		if sec >= 180 && (!c.retireAge(r, now) || c.wait.Load()) {
++			t.Fatal("corroborated age failed", sec)
++		}
++		if !c.hold(d, "g") {
++			t.Fatal("unable to establish durable marker")
++		}
++		c.restart.proof.Store(r)
++		if c.retireAge(r, now) || !c.wait.Load() {
++			t.Fatal("cleared durable marker")
++		}
++		var reopened catchupClock
++		reopened.inspect(d, "g")
++		if !reopened.restart.hard.Load() || !reopened.wait.Load() {
++			t.Fatal("lost protected recovery")
++		}
++	}
++	d := t.TempDir()
++	s := &Service{cfg: &cfg.Config{Params: &params.MainNetParams, IsArchiveNode: true, FractalAutoFallback: true, DataDir: d}}
++	r := testReceipt(now)
++	s.catchup.pending(uint(r.point.Checkpoint.NativeOrder), common.Hash(r.point.Checkpoint.NativeTip), now, func() (time.Time, bool) { return now.Add(-200 * time.Second), true })
++	s.fractalDiscovery.Store(&api.FractalDiscoveryStatus{HistorySources: 2, State: "history_only", ObservedUnix: now.Unix()})
++	s.peerReceiver.Store(&api.MainnetPeerReceiverStatus{State: "archive_history", ObservedUnix: now.Unix()})
++	if s.FractalHistoryRequired() {
++		t.Fatal("archive committed to replay without any missing work")
++	}
++	if _, err := os.Stat(filepath.Join(d, pendingName(""))); !os.IsNotExist(err) {
++		t.Fatal("spurious marker", err)
++	}
++	if !s.FractalCatchupPending() || !s.FractalIntakePending() {
++		t.Fatal("absence of direct proof was accepted")
++	}
++	s.history.mainnet.view.Store(&mainnetObservation{order: r.point.Checkpoint.NativeOrder, until: now.Add(time.Minute), stable: r.point})
++	if !s.cleanStationaryStore(now) {
++		t.Fatal("clean store")
++	}
++	for _, state := range []string{"conflicting_checkpoints", "receiving", "checking_stores", "checking_executed_pair", "waiting_for_paired_witnesses", "retry_receiving", "new_status"} {
++		s.peerReceiver.Store(&api.MainnetPeerReceiverStatus{State: state})
++		if s.cleanStationaryStore(now) {
++			t.Fatal("incomplete store", state)
++		}
++	}
++	s.peerReceiver.Store(&api.MainnetPeerReceiverStatus{State: "archive_history", Verified: 1})
++	if s.cleanStationaryStore(now) {
++		t.Fatal("active data")
++	}
++	s.peerReceiver.Store(nil)
++	s.fractalDiscovery.Store(&api.FractalDiscoveryStatus{PairedConflicts: 1})
++	if s.cleanStationaryStore(now) {
++		t.Fatal("contradictory evidence")
++	}
++	s.fractalDiscovery.Store(nil)
++	s.history.mainnet.repair.Store(true)
++	if s.cleanStationaryStore(now) {
++		t.Fatal("repair")
++	}
++}
++func TestStationaryHoldRace(t *testing.T) {
++	for range 100 {
++		r := testReceipt(time.Now())
++		c := new(catchupClock)
++		c.head.Store(&catchupHead{common.Hash(r.point.Checkpoint.NativeTip), uint(r.point.Checkpoint.NativeOrder), r.at.Add(-time.Hour)})
++		c.wait.Store(true)
++		c.restart.proof.Store(r)
++		var g sync.WaitGroup
++		g.Go(func() { c.retireAge(r, r.at) })
++		g.Go(c.hardHold)
++		g.Wait()
++		if !c.wait.Load() || !c.restart.hard.Load() {
++			t.Fatal("lost hard hold")
++		}
++	}
++}
++
++// Actual libp2p framing, three replicas plus a conflicting or absent fourth.
++// The selected pair, independent address metadata and times are fixtures.
++// This does not claim to run proof of work or a live chain.
++func TestStationaryThreePeerWire(t *testing.T) {
++	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
++	defer cancel()
++	var hosts [4]host.Host
++	var points [4]atomic.Pointer[fs.WitnessPoint]
++	p := quietPoint()
++	for i := range hosts {
++		h, e := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"), libp2p.DisableRelay())
++		if e != nil {
++			t.Fatal(e)
++		}
++		hosts[i] = h
++		defer h.Close()
++		points[i].Store(&p)
++		h.SetStreamHandler(stationaryProtocol, comparisonHandler(stationaryProtocol, func(id peer.ID, link string, order uint64) (fs.WitnessPoint, bool) {
++			v := points[i].Load()
++			if v == nil || id == "" || link == "" || order != v.Checkpoint.NativeOrder {
++				return fs.WitnessPoint{}, false
++			}
++			return *v, true
++		}))
++	}
++	for i, h := range hosts {
++		h.SetStreamHandler(predecessorProtocol, comparisonHandler(predecessorProtocol, func(id peer.ID, link string, order uint64) (fs.WitnessPoint, bool) {
++			v := points[i].Load()
++			return p, v != nil && v.Checkpoint.NativeOrder == order+1 && order == p.Checkpoint.NativeOrder
++		}))
++	}
++	var incident stationaryRecovery
++	var delayed peer.ID
++	for i, a := range hosts {
++		for j, b := range hosts {
++			if j > i {
++				if e := a.Connect(ctx, peer.AddrInfo{ID: b.ID(), Addrs: b.Addrs()}); e != nil {
++					t.Fatal(e)
++				}
++			}
++		}
++	}
++	compare := func(i, n int, expected fs.WitnessPoint) *tipReceipt {
++		var list []fractalCandidate
++		var addr = map[peer.ID]netip.Addr{}
++		for j, b := range hosts[:n] {
++			if i == j {
++				continue
++			}
++			sessions := hosts[i].Network().ConnsToPeer(b.ID())
++			if len(sessions) != 1 {
++				t.Fatal("missing direct session", i, j)
++			}
++			conn := sessions[0]
++			h := boundFractalHost{Host: hosts[i], peer: b.ID(), connections: map[string]struct{}{conn.ID(): {}}, valid: func() bool { return !conn.IsClosed() }}
++			addr[b.ID()] = netip.AddrFrom4([4]byte{192, 0, 2, byte(j + 1)})
++			list = append(list, fractalCandidate{id: b.ID(), host: h, pairedV2: true})
++		}
++		modes := map[peer.ID]lp.ID{}
++		for _, c := range list {
++			modes[c.id] = stationaryProtocol
++			if c.id == delayed {
++				modes[c.id] = predecessorProtocol
++			}
++		}
++		return probeStanding(ctx, expected, list, 3, func(c fractalCandidate) peerEvidence {
++			return peerEvidence{id: c.id, address: addr[c.id], valid: c.host.valid}
++		}, modes, func(id peer.ID, conn string) {
++			if id != "" && conn != "" {
++				incident.rejectPoint(expected)
++			}
++		})
++	}
++	for i := range 3 {
++		r := compare(i, 3, p)
++		if r == nil || !r.live(p, time.Now()) {
++			t.Fatal("new miner could not verify both direct peers", i)
++		}
++	}
++	bad := p
++	bad.Checkpoint.EVMStateRoot[0] ^= 1
++	points[3].Store(&bad)
++	if compare(0, 4, p) != nil {
++		t.Fatal("two matching replies outvoted conflict")
++	}
++	if incident.conflict.Load() == nil || *incident.conflict.Load() != p {
++		t.Fatal("lost explicit rejection")
++	}
++	incident.conflict.Store(nil)
++	bad2 := p
++	bad2.NativeStateRoot[0] ^= 1
++	points[3].Store(&bad2)
++	if compare(0, 4, p) != nil {
++		t.Fatal("native conflict ignored")
++	}
++	if incident.conflict.Load() == nil || *incident.conflict.Load() != p {
++		t.Fatal("lost native rejection")
++	}
++	incident.conflict.Store(nil)
++	points[2].Store(nil)
++	if compare(0, 3, p) != nil {
++		t.Fatal("absent second proof")
++	}
++	if incident.conflict.Load() != nil {
++		t.Fatal("missing response treated as a conflicting digest")
++	}
++	points[2].Store(&p)
++	old := compare(0, 3, p)
++	if old == nil {
++		t.Fatal("rejoin")
++	}
++	successor := p
++	successor.Checkpoint.NativeOrder++
++	successor.Checkpoint.EVMNumber++
++	successor.Checkpoint.NativeTip[0] ^= 1
++	successor.Checkpoint.EVMHash[0] ^= 1
++	points[0].Store(&successor)
++	if old.live(successor, time.Now()) || compare(1, 3, p) != nil {
++		t.Fatal("old evidence survived advancement")
++	}
++	delayed = hosts[0].ID()
++	if old.live(p, old.at.Add(stationaryTTL)) {
++		t.Fatal("expired proof")
++	}
++	again := compare(1, 3, p)
++	if again == nil || !again.live(p, time.Now()) || !again.intakeOnly || again.usable(p, time.Now(), true) {
++		t.Fatal("late first block must allow intake only")
++	}
++	delayed = ""
++	for i := range 3 {
++		points[i].Store(&successor)
++	}
++	for i := range 3 {
++		if compare(i, 3, successor) == nil {
++			t.Fatal("successor requalification", i)
++		}
++	}
++	if err := hosts[0].Network().ClosePeer(hosts[1].ID()); err != nil {
++		t.Fatal(err)
++	}
++	if old.live(p, time.Now()) {
++		t.Fatal("disconnected peer still counted")
++	}
++}
++func TestStationaryShortGapAndRetainedData(t *testing.T) {
++	now := time.Now()
++	p := quietPoint()
++	local := livePosition{p.Checkpoint.NativeOrder, common.Hash(p.Checkpoint.NativeTip)}
++	a, b := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
++	for _, gap := range []uint64{0, 1, dag.StableConfirmations, dag.StableConfirmations + 1} {
++		remote := local
++		remote.Order += gap
++		if gap > 0 {
++			remote.Block[0] ^= 1
++		}
++		contacts := []liveContact{{graph: remote}}
++		if graphAllowsStanding(local, contacts) != (gap == 0) || graphWithin(local, contacts, dag.StableConfirmations) != (gap <= dag.StableConfirmations) {
++			t.Fatal("graph lead", gap)
++		}
++		mode := compareMode(local, remote)
++		switch {
++		case gap == 0:
++			if mode != stationaryProtocol {
++				t.Fatal("wrong current mode")
++			}
++		case gap <= dag.StableConfirmations:
++			if mode != predecessorProtocol {
++				t.Fatal("delayed successor stranded", gap)
++			}
++		default:
++			if mode != "" {
++				t.Fatal("large gap skipped history")
++			}
++		}
++		if enoughHistory(local.Order, map[netip.Addr]uint64{a: remote.Order}) || enoughHistory(local.Order, map[netip.Addr]uint64{a: remote.Order, netip.MustParseAddr("::ffff:192.0.2.1"): remote.Order}) {
++			t.Fatal("one history address counted twice")
++		}
++		if enoughHistory(local.Order, map[netip.Addr]uint64{a: remote.Order, b: remote.Order}) != (gap > dag.StableConfirmations) {
++			t.Fatal("wrong history threshold", gap)
++		}
++	}
++	other := local
++	other.Block[0] ^= 1
++	if compareMode(local, other) != "" || graphWithin(local, []liveContact{{graph: other}}, dag.StableConfirmations) {
++		t.Fatal("conflicting block accepted")
++	}
++	s := &Service{cfg: &cfg.Config{Params: &params.MainNetParams, FractalAutoFallback: true, DataDir: t.TempDir()}}
++	s.history.mainnet.view.Store(&mainnetObservation{order: local.Order, stable: p, until: now.Add(time.Minute)})
++	receiver := &PeerReceiver{service: s}
++	receiver.previous.Manifest.Size = 1
++	receiver.notice("checking_mainnet")
++	if s.cleanStationaryStore(now) {
++		t.Fatal("retained data survived report reset")
++	}
++	receiver.previous.Manifest.Size = 0
++	receiver.notice("checking_mainnet")
++	if !s.cleanStationaryStore(now) {
++		t.Fatal("clean store still vetoed")
++	}
++	s.cfg.FractalAutoFallback = false
++	if s.cleanStationaryStore(now) {
++		t.Fatal("explicit state-only bypass")
++	}
++}
++
++// Time, local paired records and initial proof-cache entries are fixtures.
++// Exercise the actual admission cache, watch, age veto, incident and renewal
++// logic as one sequence for three independent decision makers.
++func TestStationaryContinuity(t *testing.T) {
++	start := time.Unix(1798675000, 0)
++	stable := mainnetReferences()[6]
++	p := quietPoint()
++	for i := range 3 {
++		for _, pause := range []int{3, 120, 179, 180, 200, 600} {
++			now := start.Add(time.Duration(pause) * time.Second)
++			s := &Service{cfg: &cfg.Config{Params: &params.MainNetParams, FractalAutoFallback: true, DataDir: t.TempDir()}}
++			c := &s.catchup
++			c.inspect(s.cfg.DataDir, "")
++			h := productionSample{uint(p.Checkpoint.NativeOrder), common.Hash(p.Checkpoint.NativeTip), p.Checkpoint.EVMNumber, common.Hash(p.Checkpoint.EVMHash)}
++			for step := 7; step > 0; step-- {
++				prev := h
++				prev.height -= uint64(step)
++				prev.order -= uint(step)
++				prev.evm[3] ^= byte(step)
++				prev.native[3] ^= byte(step)
++				if c.production.observe(prev) != (step < 7) {
++					t.Fatal("moving control", step)
++				}
++			}
++			if !c.production.observe(h) {
++				t.Fatal("control at seventh advancement")
++			}
++			replaced := h
++			replaced.native[2] ^= 1
++			replaced.evm[2] ^= 1
++			if c.production.observe(replaced) || c.production.observe(h) {
++				t.Fatal("replacement must reset production")
++			}
++			if pause != 3 {
++				s = &Service{cfg: s.cfg}
++				c = &s.catchup
++				c.inspect(s.cfg.DataDir, "")
++			}
++			if c.production.observe(h) {
++				t.Fatal("quiet tip enabled LiveSeal")
++			}
++			if c.pending(h.order, h.native, now, func() (time.Time, bool) { return start, true }) != (pause >= 180) {
++				t.Fatal("bad initial latch")
++			}
++			s.history.mainnet.view.Store(&mainnetObservation{order: uint64(h.order), stable: stable, until: now.Add(time.Minute)})
++			m := &s.history.sources
++			m.bySession = map[sourceSession]sourceProof{}
++			proof := testReceipt(now)
++			c.restart.proof.Store(proof)
++			approved := func(id peer.ID, conn string) bool {
++				return m.matches(sourceSession{id: id, conn: conn, v2: true}, stable, now)
++			}
++			for id, conn := range proof.connections {
++				m.bySession[sourceSession{id: id, conn: conn, v2: true}] = sourceProof{until: now.Add(time.Minute), boundary: stable}
++			}
++			if !m.pairedQuorum(stable, now, func(k sourceSession) bool { return approved(k.id, k.conn) }) {
++				t.Fatal("paired control")
++			}
++			if s.acceptStanding(proof, now, func(id peer.ID, conn string) bool { return id == "a" }) {
++				t.Fatal("unrelated quorum")
++			}
++			if !s.acceptStanding(proof, now, approved) || c.wait.Load() {
++				t.Fatal("verified stationarity did not release", pause, i)
++			}
++			if c.production.observe(h) {
++				t.Fatal("manufactured production observation")
++			}
++			c.restart.rejectPoint(p)
++			if !c.restart.conflicts(c.head.Load()) || c.restart.proof.Load() != nil || s.acceptStanding(proof, now, approved) {
++				t.Fatal("warm watch or stale proof masked rejection")
++			}
++			unconfirmed := testReceipt(now)
++			unconfirmed.rows[1].result = pointUnavailable
++			c.restart.proof.Store(unconfirmed)
++			if s.acceptStanding(unconfirmed, now, approved) || !c.restart.conflicts(c.head.Load()) {
++				t.Fatal("timeout cleared negative evidence")
++			}
++			for second := 1; second <= 60; second++ {
++				tick := now.Add(time.Duration(second) * time.Second)
++				renewed := testReceipt(tick)
++				if second == 60 {
++					if s.cleanStationaryStore(tick) {
++						t.Fatal("stale local evidence")
++					}
++					break
++				}
++				c.restart.proof.Store(renewed)
++				if !s.acceptStanding(renewed, tick, approved) || c.restart.conflicts(c.head.Load()) {
++					t.Fatal("new verification held", second)
++				}
++			}
++			if s.acceptStanding(proof, now.Add(9*time.Second), approved) {
++				t.Fatal("expired proof reused")
++			}
++			next := h
++			next.order++
++			next.height++
++			next.native[0] ^= 1
++			next.evm[0] ^= 1
++			if c.pending(next.order, next.native, now.Add(time.Minute), func() (time.Time, bool) { return now.Add(time.Minute), true }) || !c.production.observe(next) {
++				t.Fatal("successor did not restore advancing path")
++			}
++			t.Logf("replica=%d silence=%ds verified=59/59 renewed, successor observed", i, pause)
++		}
++	}
++}
+diff --git a/node/scripts/ci/check-stationary-mining.sh b/node/scripts/ci/check-stationary-mining.sh
+new file mode 100755
+--- /dev/null
++++ b/node/scripts/ci/check-stationary-mining.sh
+@@ -0,0 +1,23 @@
++#!/usr/bin/env bash
++# The original RC1 checks are still required. These tests cover mineability
++# on a quiet chain, not performance or proof of work.
++set -euo pipefail
++cd "$(dirname "$0")/../.."
++required=(
++ TestRC1ReportedTransitions TestStationaryControls TestStationaryRecoveryGuards
++ TestStationaryHoldRace TestStationaryThreePeerWire TestStationaryShortGapAndRetainedData
++ TestStationaryContinuity TestStationaryMiningStillChecksHolds
++ TestProductionNeedsBothAdvancingHeads TestSuccessorIntakePolicy
++ TestFractalCatchupVetoesMining TestFractalCatchupOrdinaryReadinessAtTip
++ TestMainnetColdComparison TestExecutedTailAgreement
++)
++pattern=$(IFS='|'; echo "${required[*]}")
++log=$(mktemp)
++trap 'unlink "$log"' EXIT
++go test -count=1 -v -p 1 -timeout=180s -mod=readonly -buildvcs=false -tags ordinary_asic_compat_release \
++  -run "^($pattern)$" ./p2p ./services/miner | tee "$log"
++if grep -Eq -- '--- (SKIP|FAIL):' "$log"; then exit 1; fi
++for test_name in "${required[@]}"; do
++ grep -Fq -- "--- PASS: $test_name (" "$log" || { echo "Missing $test_name" >&2; exit 1; }
++done
++echo "Mining readiness checks passed (${#required[@]} required tests)"
+diff --git a/node/services/miner/health.go b/node/services/miner/health.go
+--- a/node/services/miner/health.go
++++ b/node/services/miner/health.go
+@@ -154,19 +154,29 @@
+ 
+ // A pending checkpoint has precedence over legacy near-sync and submission
+ // options, genesis exceptions, and the pending-template backend exception.
+-func (m *Miner) waitingForFractal() bool {
++func (m *Miner) waitingForFractal() bool { return m.fractalMiningHold() != "" }
++func (m *Miner) fractalMiningHold() string {
+ 	if m == nil || m.p2pSer == nil {
+-		return false
+-	}
++		return ""
++	}
++	// A single decision includes the checkpoint veto, active selection,
++	// verified peer evidence and the exact committed head. Never turn a
++	// transient negative sample into an affirmative result.
++	if g, ok := m.p2pSer.(interface{ MainnetMiningHold() string }); ok {
++		return g.MainnetMiningHold()
++	}
++	const pending = "FractalSync checkpoint or verified handoff is pending"
+ 	if g, ok := m.p2pSer.(interface{ MainnetProductionReady() bool }); ok && !g.MainnetProductionReady() {
+-		return true
++		return pending
+ 	}
+ 	h, ok := m.p2pSer.(interface{ FractalCatchupPending() bool })
+-	return ok && h.FractalCatchupPending()
++	if ok && h.FractalCatchupPending() {
++		return pending
++	}
++	return ""
+ }
+ func (m *Miner) miningRPCReadinessAt(now time.Time) miningRPCReadiness {
+-	if m.waitingForFractal() {
+-		const why = "FractalSync checkpoint or verified handoff is pending"
++	if why := m.fractalMiningHold(); why != "" {
+ 		return miningRPCReadiness{reasonCode: templateHealthNodeSyncing, reason: why, getTemplateCode: templateHealthNodeSyncing, getTemplateReason: why}
+ 	}
+ 	if m != nil && m.cfg != nil && (m.cfg.BootstrapGenesisProvisional || (m.cfg.LocalEVMRepairPending != nil && m.cfg.LocalEVMRepairPending.Load()) ||
+diff --git a/node/services/miner/stationary_mining_test.go b/node/services/miner/stationary_mining_test.go
+new file mode 100644
+--- /dev/null
++++ b/node/services/miner/stationary_mining_test.go
+@@ -0,0 +1,62 @@
++package miner
++
++import (
++	"github.com/BlockdagNetworkLabs/bdag/config"
++	"github.com/BlockdagNetworkLabs/bdag/consensus/model"
++	"testing"
++	"time"
++)
++
++type tipTestPeers struct {
++	model.P2PService
++	hold string
++	code string
++}
++
++func (p *tipTestPeers) MainnetMiningHold() string { return p.hold }
++func (p *tipTestPeers) IsCurrent() bool           { return true }
++func (p *tipTestPeers) IsNearlySynced() bool      { return true }
++func (p *tipTestPeers) MiningPeerFreshnessSnapshot(time.Time) model.P2PMiningFreshnessSnapshot {
++	return model.P2PMiningFreshnessSnapshot{MiningFresh: p.code == model.P2PMiningFreshOK, MiningFreshReasonCode: p.code}
++}
++
++type currentMinerChain struct{ model.BlockChain }
++
++func (currentMinerChain) TryMiningReadinessSnapshot() (uint64, bool, bool) {
++	return 38430000, true, true
++}
++
++type currentMinerConsensus struct{ model.Consensus }
++
++func (currentMinerConsensus) BlockChain() model.BlockChain { return currentMinerChain{} }
++
++func TestStationaryMiningStillChecksHolds(t *testing.T) {
++	p := new(tipTestPeers)
++	m := &Miner{consensus: currentMinerConsensus{}, p2pSer: p, cfg: &config.Config{SubmitNoSynced: true, AllowMiningWhenNearlySynced: true}}
++	for _, why := range []string{"committed native tip is marked invalid", "changing", "checkpoint pending", "waiting for independent proof"} {
++		p.hold = why
++		r := m.miningRPCReadinessAt(time.Now())
++		if r.getTemplateReady || r.buildTemplateReady || r.allowed || r.getTemplateReason != why || m.canonicalMiningTemplateBypassAllowed(time.Now()) {
++			t.Fatal("lost mining hold", r)
++		}
++	}
++	p.hold = ""
++	m.cfg.BootstrapGenesisProvisional = true
++	if r := m.miningRPCReadinessAt(time.Now()); r.getTemplateReady || r.allowed {
++		t.Fatal("provisional genesis")
++	}
++	m.cfg.BootstrapGenesisProvisional = false
++	// Use an established order in the ordinary preflight, not the genesis exception.
++	for _, code := range []string{model.P2PMiningFreshPeerLeadTooHigh, model.P2PMiningFreshAllConsensusPeersStale, model.P2PMiningFreshNotEnoughPeers} {
++		p.code = code
++		r := m.miningRPCReadinessAt(time.Now())
++		if r.getTemplateReady || r.buildTemplateReady || r.allowed {
++			t.Fatal("legacy flags bypassed", code)
++		}
++	}
++
++	p.code = model.P2PMiningFreshOK
++	if r := m.miningRPCReadinessAt(time.Now()); !r.getTemplateReady || !r.buildTemplateReady || !r.allowed {
++		t.Fatal("healthy template preflight", r)
++	}
++}
+diff --git a/rebuild.sh b/rebuild.sh
+--- a/rebuild.sh
++++ b/rebuild.sh
+@@ -14,8 +14,8 @@
+  (cd "$d"; CGO_ENABLED="$cgo" go build -mod=readonly -trimpath -buildvcs=false "$@" -o "$o/$name" "$pkg")
+ }
+ for n in bdag nodeworker;do
+- p=$n; if [ "$n" = bdag ];then p=blockdag-node;fi
+- build node 1 "$p" "./cmd/$n" -tags ordinary_asic_compat_release -ldflags '-s -w -X github.com/BlockdagNetworkLabs/bdag/version.ReleaseTag=v0.3.0-rc1'
++ p=$n; tag=v0.3.0-rc1; if [ "$n" = bdag ];then p=blockdag-node; tag=v0.3.0-rc1.1;fi
++ build node 1 "$p" "./cmd/$n" -tags ordinary_asic_compat_release -ldflags "-s -w -X github.com/BlockdagNetworkLabs/bdag/version.ReleaseTag=$tag"
+ done
+ build pool 1 mining-pool ./cmd/pool
+ for n in dashboard-api pool-wallet-init pool-payer pool-schema-init;do build pool 1 "$n" "./cmd/$n"; done
+diff --git a/stack/README.txt b/stack/README.txt
+--- a/stack/README.txt
++++ b/stack/README.txt
+@@ -1,4 +1,4 @@
+-BlockDAG v0.3.0 RC1 for Linux AMD64
++BlockDAG v0.3.0 RC1.1 for Linux AMD64
+ Private, unsigned candidate for controlled testing
+ 
+ Read RELEASE-NOTES.md and UPGRADE.md before activation. Verify the archive against
+@@ -13,7 +13,7 @@
+   ./portable verify
+   export BDAGRIG_HOME="$HOME/.local/share/bdagrig"
+   ./portable stage --node
+-  python3 -B check-install.py "$BDAGRIG_HOME/releases/stack-v0.3.0-rc1"
++  python3 -B check-install.py "$BDAGRIG_HOME/releases/stack-v0.3.0-rc1.1"
+   ./portable up
+   ./portable status
+ 
+diff --git a/stack/RELEASE-NOTES.md b/stack/RELEASE-NOTES.md
+--- a/stack/RELEASE-NOTES.md
++++ b/stack/RELEASE-NOTES.md
+@@ -1,6 +1,18 @@
+-# BlockDAG v0.3.0 RC1
++# BlockDAG v0.3.0 RC1.1
+ 
+ Linux AMD64 • Mainnet 1404 • unsigned release candidate for private qualification
++
++## Mining readiness patch
++
++An advancing node retries one unstable native/EVM observation using a fresh read. An unavailable mapping, an invalid tip, a handoff or incomplete recovery still blocks work. A clock older than three minutes prompts a recovery check. An established automatic node checks for actual missing history before creating a persistent unfinished-history marker. Existing markers remain intact.
++
++When the heads have stopped moving, the node can compare its locally executed native and EVM pair directly with two independently admitted upgraded peers on distinct addresses. The comparison uses the current authenticated connections and expires in eight seconds. A disagreement vetoes the round. A checked discrepancy on the same tip blocks an earlier ready decision until a clean recheck or a tip change. Evidence about a recent predecessor can reopen ordinary block intake only. It cannot authorize mining or a checkpoint. The miner still checks chain currency, peer freshness and template state. LiveSeal still waits for both heads to advance.
++
++The original advancing path works with compatible older peers. The new stationary recovery path requires at least two supporting peers. It does not enable static-only or explicit state-only installations, overwrite recovery data or grant block-only peers a state vote. No consensus, payout, wallet or database format change is included.
++
++The included tests exercise simulated clocks, commit and peer records, actual loopback protocol exchanges and miner preflight. The community's exact modified private network and sustained live Mainnet mining are outside these results. Test a three-miner pause and simultaneous restart with real accepted work before expanding a mining rollout.
++
++## Existing RC1 behavior
+ 
+ On a clean restart the launcher distinguishes peer metadata and node keys from the native and EVM stores. It preserves local identity when both stores have been cleared. A missing counterpart, ambiguous recovery path or orphaned managed dataset record stops startup for inspection. Only the node can verify interrupted recovery under the database lock.
+ 
+@@ -10,7 +22,7 @@
+ 
+ A transfer can run longer than the three-minute activation window. If one response is temporarily missing when the transfer ends, the receiver can repeat the full survey within a 16-second budget. It keeps each round separate. An old copy can help prepare a newer one. Activation still requires a fresh checkpoint, independent matching witnesses, and both reopened headers within the time limit.
+ 
+-A conflicting history or unconfirmed pair holds activation. The receiver checks the reopened databases and both clocks. Ordinary sync handles the last three minutes. Mining and optional incremental LiveSeal wait for verified advancing heads. Keep the default automatic mode for mixed networks. Explicit state-only mode disables historical fallback.
++A conflicting history or unconfirmed pair holds activation. The receiver checks the reopened databases and both clocks. Ordinary sync handles the last three minutes. Optional incremental LiveSeal waits for verified advancing heads. Mining also supports the stationary recovery check above. Keep the default automatic mode for mixed networks. Explicit state-only mode disables historical fallback.
+ 
+ The build includes a durable shutdown check, recipient-specific mining jobs, required shared pool accounting, deterministic credit ordering and a configurable backup destination and interval. New profiles bind RPC and profiling to loopback. P2P remains available to the network. No new consensus activation height is set.
+ 
+@@ -40,7 +52,7 @@
+ 
+ ## Qualification scope
+ 
+-The node suites require 126 Mainnet checks and 32 additional checks. They include RPC message limits and bounded peer reads. The legacy transport test requests 4,001 serialized test bodies from two loopback providers and checks short replies, donor loss and reuse after reopening. The offline receiver tests also include an intentional failure control. A complete legacy-only Mainnet sync still needs a field measurement. Refer to the qualification record for the results specific to this package.
++The node suites require 135 Mainnet checks and 41 reliability checks, plus the mining readiness checks. They include RPC message limits and bounded peer reads. The legacy transport test requests 4,001 serialized test bodies from two loopback providers and checks short replies, donor loss and reuse after reopening. The offline receiver tests also include an intentional failure control. A complete legacy-only Mainnet sync still needs a field measurement. Refer to the qualification record for the results specific to this package.
+ 
+ The LiveSeal test imports actual public Mainnet orders 1 and 2 with normal validation, compares both pairs with independent node reads, and tests baseline, incremental update, restoration and reopening. The test calls the backup worker directly on a small fixture. Historical heads stay ineligible for mining. Pool accounting was checked on a disposable PostgreSQL service including duplicate submissions and a database restart. No real payout was attempted.
+ 
+diff --git a/stack/UPGRADE.md b/stack/UPGRADE.md
+--- a/stack/UPGRADE.md
++++ b/stack/UPGRADE.md
+@@ -3,6 +3,12 @@
+ An experimental package with archive digest starting `0387843a` stopped during legacy sync at order 18,200. Do not install it or roll back to it. For a stopped installation preserve the node identity, configuration, last verified data, existing transfer cache and the separate backup repository. Use the corrected package to open the same data. Leave automatic discovery enabled. Confirm both recorded heads and that mining and LiveSeal stay off during catch-up.
+ 
+ The test package beginning `42224528` fixed the native crash but could stay on slower legacy catch-up with older providers. This build also fixes the choice of the historical admission question. Reuse the same data and cache after a verified clean stop. Never force a shutdown to switch versions.
++
++## RC1.1 mining patch
++
++Stage beside the existing RC1 slot. The installer still checks every file and mode. Retain both packages and the original active configuration. Do not replace a running binary. This candidate has no database migration. Retain recovery markers and incomplete work. A healthy supported reference installation must be able to serve both moving heads throughout a rolling trial.
++
++Confirm that each of at least three upgraded nodes can reach the other two directly over distinct network addresses when testing recovery on a stationary chain. Older peers remain useful for ordinary validation, legacy history and the advancing path. They do not answer the new exact-tip comparison. Retain the existing discovery and peer verification settings.
+ 
+ ## Before switching
+ 
+@@ -10,7 +16,7 @@
+ 
+ For an older installation, check that its effective service user can read and execute the running node file. Check the latest successful durable write or verified backup against live Mainnet before stopping. If either check fails or the durable head is unknown, keep the service running and arrange verified recovery first. Never assume an in-memory head is on disk. Preserve existing keys and avoid a second writer to the same database.
+ 
+-Use the new archive in its own directory. Select the existing home explicitly. Run `./portable verify` and `./portable stage` without fresh installation options. Check the staged folder using `python3 -B check-install.py "$BDAGRIG_HOME/releases/stack-v0.3.0-rc1"`. Review inherited settings, especially network, RPC bindings and authentication, data and wallet mounts, journal and backup destination. Existing installations keep their settings. Correct inherited unsafe or incompatible settings before activation. Never run two stacks against one store.
++Use the new archive in its own directory. Select the existing home explicitly. Run `./portable verify` and `./portable stage` without fresh installation options. Check the staged folder using `python3 -B check-install.py "$BDAGRIG_HOME/releases/stack-v0.3.0-rc1.1"`. Review inherited settings, especially network, RPC bindings and authentication, data and wallet mounts, journal and backup destination. Existing installations keep their settings. Correct inherited unsafe or incompatible settings before activation. Never run two stacks against one store.
+ 
+ ## Local execution
+ 
+@@ -20,7 +26,7 @@
+ 
+ ## Switch and acceptance
+ 
+-Use `./portable up` in the extracted RC1 directory. Run `./portable status` and inspect the node and pool logs. Allow the node to discover valid peers and complete catch-up. Check network 1404, both genesis identities, matched native and EVM commitments at a common stable order, then at least two successive observations of both advancing heads. A process start alone cannot prove chain readiness. Check the actual beneficiary, accepted share journal and selected payout configuration before enabling paid use.
++Use `./portable up` in the extracted RC1.1 directory. Run `./portable status` and inspect the node and pool logs. Allow the node to discover valid peers and complete catch-up. Check network 1404, both genesis identities, matched native and EVM commitments at a common stable order, then at least two successive observations of both advancing heads. A process start alone cannot prove chain readiness. Check the actual beneficiary, accepted share journal and selected payout configuration before enabling paid use.
+ 
+ The launcher retains the old release and a copy of the previous selector during upgrade. An interrupted upgrade can already have started containers. Reconcile the active link, Docker project, mounts and configuration before retrying. Never treat a selector change as database rollback.
+ 
+diff --git a/stack/check-install.py b/stack/check-install.py
+--- a/stack/check-install.py
++++ b/stack/check-install.py
+@@ -10,7 +10,7 @@
+ base=Path(__file__).resolve().parent
+ runtime=Path(sys.argv[1]) if len(sys.argv)==2 else base/'runtime'
+ meta=json.loads((base/'BUILD.json').read_text())
+-require(meta['network']==1404 and meta['runtime_version']=='stack-v0.3.0-rc1','target')
++require(meta['network']==1404 and meta['runtime_version']=='stack-v0.3.0-rc1.1','target')
+ for k,h in meta['runtime_sha256'].items():verify(runtime/k,h)
+ for k,h in meta['component_sha256'].items():verify(base/k if k=='bdagrig' else runtime/'bin'/k,h)
+ verify(base/'SOURCE.zip',meta['source_sha256'])
+diff --git a/stack/portable b/stack/portable
+--- a/stack/portable
++++ b/stack/portable
+@@ -3,10 +3,10 @@
+ umask 077
+ cd -- "$(dirname -- "$0")"
+ cpu=amd64
+-ver=stack-v0.3.0-rc1
++ver=stack-v0.3.0-rc1.1
+ fail() { printf '%s\n' "$*" >&2; exit 1; }
+ case "${1:-help}" in
+- help|-h|--help) printf '%s\n' "BlockDAG v0.3.0 RC1 Linux $cpu · unsigned release candidate" './portable up       Install, upgrade or resume a managed deployment' './portable verify   Verify the extracted files' './portable stage [--node|--pool] [--liveseal /absolute/directory [--every 15m]]' '                    Stage without activating. Fresh install options also work with up.' './portable status   Show the active deployment' './portable down     Stop services, retaining data' 'Read RELEASE-NOTES.md before connecting to Mainnet.';exit 0;;
++ help|-h|--help) printf '%s\n' "BlockDAG v0.3.0 RC1.1 Linux $cpu · unsigned release candidate" './portable up       Install, upgrade or resume a managed deployment' './portable verify   Verify the extracted files' './portable stage [--node|--pool] [--liveseal /absolute/directory [--every 15m]]' '                    Stage without activating. Fresh install options also work with up.' './portable status   Show the active deployment' './portable down     Stop services, retaining data' 'Read RELEASE-NOTES.md before connecting to Mainnet.';exit 0;;
+  verify|stage|up|status|down) ;;
+  *) fail 'Run ./portable help';;
+ esac
+@@ -50,14 +50,14 @@
+ fi
+ if [[ -z $home ]];then
+  [[ -n ${HOME:-} ]] || fail 'Set BDAGRIG_HOME or HOME to select the installation.'
+- candidates=("$default" /opt/bdagrig "$HOME/.local/share/bdag-community/stack-v0.2.0-portable-rc2" "$HOME/.local/share/bdag-community/stack-v0.2.0-portable-rc1" "$legacy_rc3" "$legacy")
++ candidates=("$default" /opt/bdagrig "$HOME/.local/share/bdag-community/stack-v0.2.0-portable-rc2" "$HOME/.local/share/bdag-community/stack-v0.2.0-portable-rc1" "$legacy_rc3" "$HOME/.local/share/bdag-community/stack-v0.3.0-rc1" "$legacy")
+  if (( ${#as_owner[@]} ));then
+    # sudo can set HOME to /root. An unprivileged pool cannot reach it.
+    owner_home=$(getent passwd "$SUDO_UID" | cut -d: -f6)
+    [[ $owner_home == /* && $owner_home != / && -d $owner_home ]] || fail 'Set BDAGRIG_HOME to a directory accessible to the service owner.'
+    base="$owner_home/.local/share/bdag-community"
+    legacy="$base/$ver"
+-   candidates+=("$owner_home/.local/share/bdagrig" "$base/stack-v0.2.0-portable-rc"{1,2,3} "$legacy")
++   candidates+=("$owner_home/.local/share/bdagrig" "$base/stack-v0.2.0-portable-rc"{1,2,3} "$base/stack-v0.3.0-rc1" "$legacy")
+  fi
+  for dir in "${candidates[@]}"; do
+    if present "$dir";then
+@@ -153,7 +153,7 @@
+  if [[ -z $old ]];then
+    if grep -Eq '^(node|pool|postgres|miner-route|dashboard|minerops)$' <<< "$names"; then fail 'A stack already exists outside this installation. No second stack started.';fi
+    volumes=""
+-   for prior in stack-v020-portable-rc1 stack-v020-portable-rc2 stack-v020-portable-rc3 stack-v030-rc1;do
++   for prior in stack-v020-portable-rc1 stack-v020-portable-rc2 stack-v020-portable-rc3 stack-v030-rc1 stack-v030-rc11;do
+      volumes+=$(docker volume ls --filter "label=com.docker.compose.project=$prior" -q)
+    done
+    [[ -z $volumes ]] || fail 'An existing project volume was found. No second stack started.'
+diff --git a/stack/runtime/release-payload.env b/stack/runtime/release-payload.env
+--- a/stack/runtime/release-payload.env
++++ b/stack/runtime/release-payload.env
+@@ -1,6 +1,6 @@
+ BDAG_RELEASE_CHANNEL=local
+-BDAG_RELEASE_VERSION=stack-v0.3.0-rc1
+-BDAG_STACK_RELEASE_TAG=stack-v0.3.0-rc1
++BDAG_RELEASE_VERSION=stack-v0.3.0-rc1.1
++BDAG_STACK_RELEASE_TAG=stack-v0.3.0-rc1.1
+ BDAG_RELEASE_PAYLOAD_TARGET=linux-amd64
+ BDAG_RELEASE_PAYLOAD_ARCH=amd64
+ DOCKER_PLATFORM=linux/amd64
+diff --git a/stack/runtime/version.txt b/stack/runtime/version.txt
+--- a/stack/runtime/version.txt
++++ b/stack/runtime/version.txt
+@@ -1 +1 @@
+-stack-v0.3.0-rc1
++stack-v0.3.0-rc1.1
