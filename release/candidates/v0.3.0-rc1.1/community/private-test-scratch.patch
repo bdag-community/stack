@@ -1,0 +1,22 @@
+--- a/node/scripts/ci/check-mainnet-peer-sync.sh
++++ b/node/scripts/ci/check-mainnet-peer-sync.sh
+@@ -2,6 +2,8 @@
+ # Ordinary Mainnet must boot and select verified state without an operator.
+ # Missing tests, build-tag exclusions, skipped cases and failed tests all fail.
+ set -euo pipefail
++# Test scratch folders must be private (0700); the default umask on many hosts gives 0775.
++umask 077
+ cd "$(dirname "$0")/../.."
+ python3 -IB scripts/ci/qa.py plan >/dev/null
+ required=(
+--- a/node/scripts/ci/check-rc1-reliability.sh
++++ b/node/scripts/ci/check-rc1-reliability.sh
+@@ -1,6 +1,8 @@
+ #!/usr/bin/env bash
+ # Run from the source tree in a private loopback namespace.
+ set -euo pipefail
++# Test scratch folders must be private (0700); the default umask on many hosts gives 0775.
++umask 077
+ cd "$(dirname "$0")/../.."
+ tests=(
+  TestMainnetSurveyAcrossHistoricalAdmission TestRC1CommonAdmissionQuestion TestRC1HistoricalProviderOverLoopback
