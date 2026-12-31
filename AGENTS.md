@@ -1,5 +1,11 @@
 # Pool Stack Agent Notes
 
+## Working on v0.3.0 RC1
+
+Read the [maintainer guide](release/candidates/v0.3.0-rc1/MAINTAINERS.md), [sync decisions](release/candidates/v0.3.0-rc1/SYNC.md) and [regression guide](release/candidates/v0.3.0-rc1/VALIDATION.md) alongside the release procedure below. They describe the unsigned Linux AMD64 candidate identified by tarball digest `d9f91aa6…`. Confirm the complete digest, actual entry point and starting data before reusing evidence.
+
+A code or documentation change should name the user-visible result, what must stay true, one plausible counterexample and the smallest test that distinguishes it. Check the recent decisions that produced the current state and the downstream consequences through restart. Keep a failed reproduction and a negative control for a defect. Verify the actual package separately. Preserve valid evidence and report the first unproven step. Maintain these candidate notes when the described behavior changes.
+
 ## First action for every agent
 
 Before building or announcing a date, read [the release procedure](release/README.md).

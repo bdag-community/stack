@@ -1,5 +1,7 @@
 # BlockDAG v0.3.0 RC1 · Linux AMD64
 
+[Maintainer guide and component map](MAINTAINERS.md) · [FractalSync and legacy behavior](SYNC.md) · [Tests, troubleshooting and evidence](VALIDATION.md)
+
 This review covers the portable Mainnet 1404 candidate. The [operator guide and changelog](https://github.com/bdag-community/bdag-stack-releases/pull/7) describe the changes since v0.2.0 RC3. The current public installer and publication workflows remain unchanged.
 
 ## What to review

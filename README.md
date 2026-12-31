@@ -1,5 +1,7 @@
 # pool-stack-docker-stack
 
+**Reviewing v0.3.0 RC1 for Linux AMD64?** Start with the [candidate guide](release/candidates/v0.3.0-rc1/MAINTAINERS.md), [Mainnet sync behavior](release/candidates/v0.3.0-rc1/SYNC.md) and [validation steps](release/candidates/v0.3.0-rc1/VALIDATION.md). The portable review package has its own installation path. The commands below describe the standard stack.
+
 This stack can be run in any environment where docker is installed. It includes
 an upgradable BDAG node, a mining pool with its database, the Redis-backed
 dashboard runtime from `bdag-community/redis-dash`, and a host-level
