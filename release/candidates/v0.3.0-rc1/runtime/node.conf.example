@@ -1,0 +1,62 @@
+# BlockDAG node configuration for the Docker Compose stack.
+
+# P2P listen
+listen=0.0.0.0
+port=8150
+p2ptcpport=8150
+# Leave externalip unset by default. Set BDAG_P2P_ADVERTISE_IP only when this
+# host has a reachable public/static address or correct port forwarding.
+
+# BDAG RPC listen
+rpclisten=127.0.0.1:38131
+
+# EVM RPC listen
+evm.http.addr=127.0.0.1
+evm.http.port=18545
+evm.ws.addr=127.0.0.1
+evm.ws.port=18546
+
+
+# Mainnet bootstrap addresses are part of the executable. Direct verification is required.
+# Existing installations retain the operator configuration.
+
+
+
+
+# Zero uses available networking resources without a fixed peer-count ceiling.
+maxpeers=0
+maxinbound=0
+cache=2048
+cache.database=70
+
+# RPC auth. Must match NODE_RPC_USER / NODE_RPC_PASS in .env.
+rpcuser=bdag_mainnet_rpc
+rpcpass=change-me-mainnet-rpc-password
+
+# Storage paths
+datadir=/var/lib/bdagStack/node
+logdir=/var/log/bdagStack
+
+# Native metrics endpoint
+metrics=true
+profile=127.0.0.1:1234
+
+# Keep empty unless node mining is intentionally enabled.
+miningaddr=
+
+modules=Blockdag
+modules=miner
+
+evm.http.api=eth,net,web3,txpool
+http.readtimeout=45s
+http.writetimeout=45s
+http.idletimeout=45s
+# Archive mode appends `--gcmode archive` here (bdagrig archive mode); there is
+# no node-level --archival flag. These are go-ethereum flags for the embedded EVM.
+evmenv="--metrics --cache 2048"
+rpcmaxclients=64
+rpcmaxclientsperhost=16
+rpcmaxconcurrentreqs=500
+rpcrequesttimeout=60s
+http.ratelimit=1800
+http.rateburst=3200
